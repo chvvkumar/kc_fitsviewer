@@ -31,9 +31,9 @@ Drop any file from the folder. Frames are ordered by filter, then by capture tim
 
 Up and Down jump between filter groups. Home and End go to the ends of the current group. S switches to time order across all filters; Up and Down do nothing there.
 
-### Cull a whole night
+### Culling a whole night or Session or multiple folders
 
-Drop the top folder. Every folder below it that holds images becomes its own list, with its own order, statistics and `rejected` subfolder. PageDown and PageUp move between folders. F opens the folder list. Each row shows the folder's frame count, its rejected count when above zero, and a mark if you opened it in this session. Counts date from when the tree was read and follow your own rejects; F5 reads the tree again.
+Drop the top folder. Folder below it that have images becomes their own list, with its own order, statistics and `rejected` subfolder. PageDown and PageUp move between folders. F opens the folder list. Each row shows the folder's frame count, its rejected count when above zero, and a mark if you opened it in this session. Counts date from when the tree was read and follow your own rejects; F5 reads the tree again.
 
 ![The folder list over a dimmed frame, one row per image folder with its frame count](docs/folders.png)
 

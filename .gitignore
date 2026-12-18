@@ -1,0 +1,20 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local settings written beside the exe
+kcfits.toml
+
+# Astro image data must never be committed
+*.fits
+*.fit
+*.fts
+*.fz
+*.xisf
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

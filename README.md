@@ -76,6 +76,10 @@ Bayer frames display in colour with a separate stretch per channel, so the backg
 
 ## Keys
 
+F1 shows this list in the viewer.
+
+![The key list overlay opened with F1](docs/help.jpg)
+
 | Key | Action |
 | --- | --- |
 | Left / Right | previous / next frame |

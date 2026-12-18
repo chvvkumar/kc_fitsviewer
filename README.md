@@ -2,6 +2,8 @@
 
 A Windows viewer for culling astrophotography sub-exposures: it flips through FITS and XISF frames from NINA, ASIStudio or PixInsight and moves the bad ones into a `rejected` subfolder with one key.
 
+![A colour frame fitted to the window, with the status line below](docs/main.jpg)
+
 ## Quick start
 
 You need Windows 11, 64-bit. Windows 10 is untested.
@@ -33,6 +35,8 @@ Up and Down jump between filter groups. Home and End go to the ends of the curre
 
 Drop the top folder. Every folder below it that holds images becomes its own list, with its own order, statistics and `rejected` subfolder. PageDown and PageUp move between folders. F opens the folder list. Each row shows the folder's frame count, its rejected count when above zero, and a mark if you opened it in this session. Counts date from when the tree was read and follow your own rejects; F5 reads the tree again.
 
+![The folder list over a dimmed frame, one row per image folder with its frame count](docs/folders.png)
+
 The walk skips folders named by your `rejected_dir` setting (`rejected` unless you changed it), skips hidden and system folders, and does not follow junctions or symbolic links. It goes no deeper than 12 levels below the dropped folder and stops at 5000 image folders. A notice tells you when either limit applied.
 
 Coming back to a folder returns you to the frame you left. A folder you have not opened yet starts at its first frame.
@@ -40,6 +44,8 @@ Coming back to a folder returns you to the frame you left. A folder you have not
 ### Judge star shapes at full resolution
 
 Press 1 to see one image pixel per screen pixel at the cursor. Press K so the zoom and position carry over to the next frame, then flip: the same stars stay in view while they change. The view carries over only between frames of the same pixel size. R returns to fit.
+
+![The same frame at 100%](docs/zoom.jpg)
 
 ### Find frames hit by cloud or dawn
 

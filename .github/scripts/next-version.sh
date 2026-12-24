@@ -4,6 +4,8 @@
 #   next-version.sh main|dev|snd   print the version to release from a push to that branch
 #   next-version.sh check-main     print the stable version a pull request into main would release;
 #                                  also fails unless it is above every existing stable tag
+#   next-version.sh released B     print the tag of branch B's channel that sits on HEAD, if any
+#   next-version.sh last B         print the nearest tag of branch B's channel reachable from HEAD, if any
 #   next-version.sh --self-test    run the built-in table of cases
 #
 # Grammar: X.Y.Z (main), X.Y.Z-beta.N (dev), X.Y.Z-beta.N.alpha.M (snd). Tags are "v" + version.
@@ -74,6 +76,44 @@ compute() {
       return 1
       ;;
   esac
+}
+
+# channel_tag BRANCH, with tags on stdin: prints the first tag that is a release of that branch's
+# channel (main: stable, dev: beta, snd: alpha), or nothing.
+channel_tag() {
+  local re line
+  case $1 in
+    main) re="^v$NUM\\.$NUM\\.$NUM$" ;;
+    dev) re="^v$NUM\\.$NUM\\.$NUM-beta\\.$NUM$" ;;
+    snd) re="^v$NUM\\.$NUM\\.$NUM-beta\\.$NUM\\.alpha\\.$NUM$" ;;
+    *)
+      echo "unknown branch '$1' (expected main, dev or snd)" >&2
+      return 1
+      ;;
+  esac
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%"$CR"}
+    if [[ $line =~ $re ]]; then
+      echo "$line"
+      return 0
+    fi
+  done
+}
+
+# last_channel_tag BRANCH: nearest tag of that channel reachable from HEAD, or nothing.
+# The globs are looser than the grammar; the result is only used as a diff base.
+last_channel_tag() {
+  local -a pick
+  case $1 in
+    main) pick=(--match 'v[0-9]*' --exclude '*-*') ;;
+    dev) pick=(--match 'v[0-9]*-beta.[0-9]*' --exclude '*alpha*') ;;
+    snd) pick=(--match 'v[0-9]*-beta.[0-9]*.alpha.[0-9]*') ;;
+    *)
+      echo "unknown branch '$1' (expected main, dev or snd)" >&2
+      return 1
+      ;;
+  esac
+  git describe --tags --abbrev=0 "${pick[@]}" HEAD 2>/dev/null || true
 }
 
 cargo_version() {
@@ -151,6 +191,26 @@ self_test() {
   check dev "" FAIL
   check feature 0.1.0 FAIL
 
+  # A commit that already carries a tag of the branch's channel is not released again.
+  check_tag() {
+    local branch=$1 want=$2 got
+    shift 2
+    got=$(printf '%s\n' "$@" | channel_tag "$branch" 2>/dev/null) || got=FAIL
+    count=$((count + 1))
+    if [ "$got" != "$want" ]; then
+      fails=$((fails + 1))
+      echo "FAIL: released $branch [$*]: expected '$want', got '$got'" >&2
+    fi
+  }
+  check_tag snd ""
+  check_tag snd v0.2.0-beta.1.alpha.2 v0.2.0-beta.1.alpha.2
+  check_tag snd "" v0.2.0-beta.1 v0.2.0 junk v0.2.0-beta.1.alpha.x v0.2.0-beta.1.alpha.02
+  check_tag dev v0.2.0-beta.3 v0.2.0-beta.2.alpha.9 $'v0.2.0-beta.3\r' v0.2.0
+  check_tag dev "" v0.2.0-beta.2.alpha.9 v0.2.0 v0.2.0-beta.x
+  check_tag main v0.2.0 v0.2.0-beta.3 v0.2.0-beta.3.alpha.1 v0.2.0
+  check_tag main "" v0.2.0-beta.3 v0.2 v0.2.0.1 0.2.0
+  check_tag feature FAIL v0.2.0
+
   # The Cargo.toml reader takes the [package] version only.
   local tmp
   tmp=$(mktemp)
@@ -173,13 +233,19 @@ case ${1:-} in
   --self-test)
     self_test
     ;;
+  released)
+    git tag --points-at HEAD | channel_tag "${2:-}"
+    ;;
+  last)
+    last_channel_tag "${2:-}"
+    ;;
   main | dev | snd | check-main)
     root=$(git rev-parse --show-toplevel)
     ver=$(cargo_version "$root/Cargo.toml" | tr -d '\r')
     git -C "$root" tag --list | compute "$1" "$ver"
     ;;
   *)
-    echo "usage: next-version.sh main|dev|snd|check-main|--self-test" >&2
+    echo "usage: next-version.sh main|dev|snd|check-main|released BRANCH|last BRANCH|--self-test" >&2
     exit 2
     ;;
 esac

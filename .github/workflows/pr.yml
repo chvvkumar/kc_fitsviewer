@@ -18,7 +18,8 @@ concurrency:
 jobs:
   build-test:
     name: Build and test
-    # Runner for the Windows build. Change the label here to move this job.
+    # Runner for the Windows build. Keep pull request jobs on GitHub-hosted runners: on a public
+    # repository a self-hosted runner would execute pull request code once a run is approved.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,8 +40,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Exact version on purpose. Dependabot does not update this line: raise it by hand.
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --locked --version 0.23.0
       - name: Audit Cargo.lock
         run: cargo audit
 
@@ -70,15 +72,20 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # Runs for every target so the check always reports; only main has a rule to enforce.
-      - name: Cargo version is a new stable version
+      # Computes, without publishing anything, the version a merge would release on the target
+      # branch. It fails when the release run on that branch would refuse the Cargo.toml version.
+      - name: Cargo version is releasable on the target branch
         env:
           BASE: ${{ github.base_ref }}
         run: |
-          if [ "$BASE" != main ]; then
-            echo "Not a pull request into main: nothing to check."
-            exit 0
-          fi
+          case "$BASE" in
+            main) mode=check-main ;;
+            dev | snd) mode=$BASE ;;
+            *)
+              echo "::error::Unexpected base branch."
+              exit 1
+              ;;
+          esac
           git fetch --tags --force --quiet origin
-          version=$(bash .github/scripts/next-version.sh check-main)
-          echo "Merging this pull request releases $version."
+          version=$(bash .github/scripts/next-version.sh "$mode")
+          echo "A release from $BASE would now be $version."

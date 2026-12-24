@@ -20,7 +20,7 @@ use kcfits::watch::{self, Change, Watcher};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -774,7 +774,7 @@ struct Viewer {
     /// A newer version is out: the status line flags it and U opens its page.
     update: Option<Version>,
     /// Answer of the update check running in the background.
-    update_rx: Option<Receiver<Result<Option<Version>, String>>>,
+    update_rx: Option<Receiver<Result<Option<Version>, update::Failed>>>,
 }
 
 fn unix_now() -> u64 {
@@ -796,13 +796,13 @@ impl Viewer {
         let (c, n) = (ctx.clone(), notes_tx.clone());
         std::thread::spawn(move || settings_saver(config, save_rx, saved_tx, n, c));
         let (channel, bad_channel) = update::effective_channel(&settings.update_channel, &update::running());
-        if bad_channel {
-            let _ = notes_tx.send("update_channel in kcfits.toml is not stable, beta or alpha; following this build's channel".into());
-        }
+        let bad_channel = bad_channel.then(|| "update_channel in kcfits.toml is not stable, beta or alpha; following this build's channel".to_string());
         let c = ctx.clone();
         std::thread::spawn(move || {
-            if let Some(note) = stale_registration() {
-                let _ = notes_tx.send(note);
+            // One message, so neither startup notice replaces the other.
+            let notes: Vec<String> = bad_channel.into_iter().chain(stale_registration()).collect();
+            if !notes.is_empty() {
+                let _ = notes_tx.send(notes.join("   "));
                 c.request_repaint();
             }
         });
@@ -880,18 +880,20 @@ impl Viewer {
             view_dims: None,
             screen: (3840, 2160),
             channel,
-            update: update::pending(&settings.update_found, channel, &update::running()),
+            update: update::flag(&settings, &update::running()),
             update_rx: None,
             settings,
         }
     }
 
     /// Starts the daily update check in the background when it is due. Nothing waits for it: a
-    /// check still running when the viewer closes ends with the process.
+    /// check still running when the viewer closes ends with the process, and the attempt is
+    /// already on disk.
     fn check_for_update(&mut self) {
-        if !self.settings.update_check || !update::due(unix_now(), self.settings.update_checked) {
+        if !update::begin(&mut self.settings, unix_now()) {
             return;
         }
+        self.save_settings();
         let (tx, rx) = channel();
         self.update_rx = Some(rx);
         let (channel, ctx) = (self.channel, self.ctx.clone());
@@ -901,20 +903,21 @@ impl Viewer {
         });
     }
 
-    /// Records the answer of the update check. A failed check is silent and tried again an hour
-    /// later at the earliest; it keeps the update already known.
+    /// Records the answer of the update check. A failed check, or one whose thread died, is silent
+    /// and changes nothing: the start already put the next attempt an hour away.
     fn receive_update(&mut self) {
-        let Some(result) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        let result = match self.update_rx.as_ref().map(|rx| rx.try_recv()) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Err(TryRecvError::Disconnected)) => Err(update::Failed),
+            Some(Ok(result)) => result,
+        };
         self.update_rx = None;
-        match result {
-            Ok(found) => {
-                self.settings.update_checked = unix_now();
-                self.settings.update_found = found.map_or(String::new(), |v| v.to_string());
-                self.update = update::pending(&self.settings.update_found, self.channel, &update::running());
-            }
-            Err(_) => self.settings.update_checked = update::after_failure(unix_now()),
+        if let Ok(found) = result {
+            self.settings.update_checked = unix_now();
+            self.settings.update_found = update::merged(self.settings.update_found, found, self.channel, &update::running());
+            self.update = self.settings.update_found;
+            self.save_settings();
         }
-        self.save_settings();
     }
 
     /// Opens a file (its folder only), or a folder and every image folder under it, with no Bayer
@@ -1689,8 +1692,10 @@ impl Viewer {
             self.open(&path);
             self.ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
-        if let Some(note) = self.notes.try_iter().last() {
-            self.notice = note;
+        // Notes of one pass share the line; none replaces another.
+        let notes: Vec<String> = self.notes.try_iter().collect();
+        if !notes.is_empty() {
+            self.notice = notes.join("   ");
         }
         self.receive_update();
         while let Ok(msg) = self.loader.results.try_recv() {
@@ -3219,53 +3224,100 @@ mod tests {
     }
 
     /// The flag comes from the stored version alone, U acts once per press and opens only the page
-    /// built from that version, and the answer of a check is stored for the next start.
+    /// built from that version, and only an answer of a check changes what is stored.
     #[test]
     fn update_flag_key_and_check_result() {
-        let key = |repeat| egui::Event::Key { key: Key::U, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
-        assert_eq!(once_presses(&[key(false), key(true)]), vec![Once::Update]);
+        let key = |repeat, modifiers| egui::Event::Key { key: Key::U, physical_key: None, pressed: true, repeat, modifiers };
+        let none = egui::Modifiers::NONE;
+        assert_eq!(once_presses(&[key(false, none), key(true, none), key(false, egui::Modifiers::COMMAND)]), vec![Once::Update], "no repeat, no Ctrl+U");
         let opened = |v: &Viewer| {
             v.ctx.output(|o| o.commands.iter().filter_map(|c| if let egui::OutputCommand::OpenUrl(u) = c { Some(u.url.clone()) } else { None }).collect::<Vec<_>>())
+        };
+        let answer = |v: &mut Viewer, result| {
+            let (tx, rx) = channel();
+            v.update_rx = Some(rx);
+            tx.send(result).unwrap();
+            v.receive_update();
+            assert!(v.update_rx.is_none());
         };
         let mut v = viewer(Vec::new(), 0);
         assert!(v.update.is_none() && v.update_rx.is_none(), "no check starts on its own in a test");
         v.press(vec![Once::Update]);
         assert!(opened(&v).is_empty() && v.status().1.is_empty() && !v.status().0.contains("update"));
+        // Nothing newer, with nothing stored: still no flag.
+        answer(&mut v, Ok(None));
+        answer(&mut v, Ok(Some(update::running())));
+        assert!(v.update.is_none() && v.settings.update_found.is_none() && v.settings.update_checked > 1_700_000_000);
+        // Switched off or not due: no check starts and nothing is written.
+        let before = v.settings.clone();
+        v.check_for_update();
+        v.settings.update_check = false;
+        v.settings.update_checked = 0;
+        v.check_for_update();
+        assert!(v.update_rx.is_none() && v.save_seq == 2, "two answers saved, no start");
+        v.settings = before;
 
-        let (tx, rx) = channel();
-        v.update_rx = Some(rx);
-        tx.send(Ok(Version::parse("999.0.0"))).unwrap();
-        v.receive_update();
-        assert!(v.update_rx.is_none() && v.settings.update_found == "999.0.0" && v.settings.update_checked > 1_700_000_000);
+        let newer = Version::parse("999.0.0");
+        answer(&mut v, Ok(newer));
+        assert!(v.settings.update_found == newer && v.update == newer);
         let (left, flag, _) = v.status();
         assert_eq!(&left[flag], "update 999.0.0 (U)");
-        v.press(vec![Once::Update]);
+        v.tree = Some(tree_of(1));
+        v.press(vec![Once::FolderList, Once::Update]);
+        assert!(v.folder_list.is_open() && opened(&v).is_empty(), "the folder list takes the key");
+        v.press(vec![Once::Escape, Once::Update]);
         assert_eq!(opened(&v), ["https://github.com/chvvkumar/kc_fitsviewer/releases/tag/v999.0.0"]);
+        v.tree = None;
         v.files = vec![entry("a.fits", "L", "")];
         v.notice = "note".into();
         let (left, flag, _) = v.status();
         assert!(left.ends_with("   update 999.0.0 (U)   note") && &left[flag] == "update 999.0.0 (U)", "{left}");
 
-        // A failed check keeps the flag and asks again in an hour; an answer with nothing newer clears it.
-        let (tx, rx) = channel();
+        // A failed check and a check thread that died change nothing: the start recorded the attempt.
+        let (before, saves) = (v.settings.clone(), v.save_seq);
+        answer(&mut v, Err(update::Failed));
+        let (tx, rx) = channel::<Result<Option<Version>, update::Failed>>();
         v.update_rx = Some(rx);
-        tx.send(Err("offline".into())).unwrap();
         v.receive_update();
-        let since = unix_now() - v.settings.update_checked;
-        assert!(v.update.is_some() && v.settings.update_found == "999.0.0" && (update::INTERVAL - update::RETRY..update::INTERVAL).contains(&since));
-        let (tx, rx) = channel();
-        v.update_rx = Some(rx);
-        tx.send(Ok(Some(update::running()))).unwrap();
+        assert!(v.update_rx.is_some(), "still running");
+        drop(tx);
         v.receive_update();
-        assert!(v.update.is_none() && v.settings.update_found == update::VERSION);
+        assert!(v.update_rx.is_none() && v.update == newer && v.settings == before && v.save_seq == saves);
+        // An answer with nothing newer keeps the flag: it never lowers what is stored.
+        v.settings.update_checked = 0;
+        answer(&mut v, Ok(None));
+        answer(&mut v, Ok(Some(update::running())));
+        assert!(v.update == newer && v.settings.update_found == newer && v.settings.update_checked > 1_700_000_000);
 
-        // At start: a stored newer version is flagged before any check; a bad channel falls back with a notice.
+        // At start: a stored newer version is flagged before any check. A bad channel falls back,
+        // with a notice from a background thread.
         let config = std::env::temp_dir().join(format!("kcfits-app-test-update-{}.toml", std::process::id()));
-        let stored = Settings { update_found: "999.0.0".into(), update_channel: "nightly".into(), ..Settings::default() };
-        let mut v = Viewer::new(egui::Context::default(), stored, config);
-        assert!(v.update == Version::parse("999.0.0") && v.channel == update::running().channel());
+        let start = |s: Settings| Viewer::new(egui::Context::default(), s, config.clone());
+        let mut v = start(Settings { update_found: newer, update_channel: "nightly".into(), ..Settings::default() });
+        assert!(v.update == newer && v.channel == update::running().channel());
+        let t = Instant::now();
+        while !v.notice.contains("update_channel") {
+            assert!(t.elapsed() < Duration::from_secs(20), "timed out; notice: {}", v.notice);
+            std::thread::sleep(Duration::from_millis(5));
+            v.receive();
+        }
+        // Not flagged: a version the channel does not see, and any version with the check switched off.
+        assert!(start(Settings { update_found: Version::parse("999.0.0-beta.1"), update_channel: "stable".into(), ..Settings::default() }).update.is_none());
+        assert!(start(Settings { update_found: newer, update_check: false, ..Settings::default() }).update.is_none());
+    }
+
+    /// Notes that arrive in the same pass share the line.
+    #[test]
+    fn notes_of_one_pass_are_joined() {
+        let mut v = viewer(Vec::new(), 0);
+        let (tx, rx) = channel();
+        v.notes = rx;
+        tx.send("first".to_string()).unwrap();
+        tx.send("second".to_string()).unwrap();
         v.receive();
-        assert!(v.notice.contains("update_channel"), "{}", v.notice);
+        assert_eq!(v.notice, "first   second");
+        v.receive();
+        assert_eq!(v.notice, "first   second", "no note: the line stays");
     }
 
     /// A toggles auto-stretch once per press. Off: the frame is drawn again from memory with no

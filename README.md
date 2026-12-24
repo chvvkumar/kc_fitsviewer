@@ -113,7 +113,7 @@ At the left: file name, folder position when you opened a folder, zoom, then fla
 - `loading` or `cannot show: <reason>` follows the name when a frame has no image yet or cannot be read.
 - `folder 3/14` and a shortened folder path appear when you opened a folder. A `+` after the count means the walk is still running.
 - Flags: `KEEP` (K), `LOCK` (L), `NO STRETCH` (A), `bayer <pattern>` (B), `reading headers`, `time order` (S), and `REJECTED VIEW` at the start of the line.
-- `update <version> (U)`, in blue, appears when a newer version is out. U opens its release page in your browser. See [Update check](#update-check).
+- `update <version> (U)`, in blue, appears when a newer version is out and the update check is on. U opens its release page in your browser. See [Update check](#update-check).
 
 I shows header values for the frame. F3 shows flip and render times and cache sizes.
 
@@ -129,19 +129,21 @@ The viewer keeps its settings in `kcfits.toml` beside `kcfits.exe`, or in `%APPD
 | `ram_budget_mb` | `0` | Cache limit in MB. 0 means a quarter of physical RAM, at most 4096 |
 | `maximized` | `false` | Start maximized |
 | `window` | none | Window position and size as `[x, y, width, height]` |
-| `update_check` | `true` | Ask GitHub once a day whether a newer version is out |
+| `update_check` | `true` | Ask GitHub once a day whether a newer version is out. `false` sends nothing and shows no update flag |
 | `update_channel` | none | Which releases to look for: `"stable"`, `"beta"` or `"alpha"`. Unset follows the build you run |
 
-The viewer also writes `update_checked` and `update_found` there: the time of the last check and the version it found.
+The viewer also writes two keys of its own there. `update_checked` is the time the next check is counted from: the last answer, or 23 hours before the last attempt that brought none. `update_found` is the newest version a check found.
 
 ## Update check
 
-At start, when the last check is at least 24 hours old, the viewer asks GitHub for the list of KCFITS Viewer releases. When a newer version is out, the status line shows `update <version> (U)` until you update, and U opens that release's page in your browser. The viewer downloads and installs nothing.
+At start, when the last check is at least 24 hours old, the viewer asks GitHub for the newest KCFITS Viewer release. When a newer version is out, the status line shows `update <version> (U)` and U opens that release's page in your browser. The viewer downloads and installs nothing.
 
 - What is sent: one request to `api.github.com` per day, with the viewer's version in the `User-Agent` header. No identifier, no file names, no settings. GitHub sees your IP address, as any website does.
-- A failed check is silent. The next start, an hour later at the earliest, tries again.
-- To turn it off, set `update_check = false` in `kcfits.toml`.
+- The flag stays until you update, or until a later check finds a still newer version and shows that one. A release that was withdrawn stays flagged until a newer one is out.
+- A check without an answer is silent. The next start, an hour later at the earliest, tries again.
+- To turn it off, set `update_check = false` in `kcfits.toml`. The viewer then sends no request and shows no flag, also not for a version found earlier.
 - Channels: `stable` looks for stable releases only, `beta` for beta and stable, `alpha` for all three. A stable build follows `stable` unless `update_channel` says otherwise.
+- Proxy: the request uses a proxy named in the environment variables `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY`, and honours `NO_PROXY`. A proxy set only in the Windows settings is not used; behind one the check gets no answer.
 
 ## Right-click entries in Explorer
 

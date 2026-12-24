@@ -7,17 +7,10 @@ use std::process::Command;
 #[path = "src/version.rs"]
 mod version;
 
-/// The version compiled in. A release build sets `KCFITS_VERSION` (no leading `v`); it may only
-/// add a pre-release part to the version in `Cargo.toml`.
+/// The version compiled in: `KCFITS_VERSION` when a release build sets it, else the package version.
 fn app_version() -> Result<String, String> {
     let package = std::env::var("CARGO_PKG_VERSION").map_err(|e| format!("CARGO_PKG_VERSION: {e}"))?;
-    let chosen = std::env::var("KCFITS_VERSION").unwrap_or_else(|_| package.clone());
-    let v = version::Version::parse(&chosen)
-        .ok_or(format!("version {chosen:?} is not X.Y.Z, X.Y.Z-beta.N or X.Y.Z-beta.N.alpha.M"))?;
-    if v.core() != package {
-        return Err(format!("KCFITS_VERSION {chosen} does not match version {package} in Cargo.toml"));
-    }
-    Ok(chosen)
+    version::app_version(&package, std::env::var("KCFITS_VERSION").ok().as_deref())
 }
 
 /// Directory holding windres: PATH first, then the per-user WinLibs install.

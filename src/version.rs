@@ -75,6 +75,17 @@ impl Version {
     }
 }
 
+/// The version to compile in: `chosen` (the `KCFITS_VERSION` of a release build, no leading `v`)
+/// when set and not empty, else `package`. `chosen` may only add a pre-release part to `package`.
+pub fn app_version(package: &str, chosen: Option<&str>) -> Result<String, String> {
+    let chosen = chosen.filter(|c| !c.is_empty()).unwrap_or(package);
+    let v = Version::parse(chosen).ok_or(format!("version {chosen:?} is not X.Y.Z, X.Y.Z-beta.N or X.Y.Z-beta.N.alpha.M"))?;
+    if v.core() != package {
+        return Err(format!("KCFITS_VERSION {chosen} does not match version {package} in Cargo.toml"));
+    }
+    Ok(chosen.to_string())
+}
+
 impl Ord for Version {
     /// Semver order: a pre-release sorts before its stable version, `beta.N` before `beta.N.alpha.M`.
     fn cmp(&self, other: &Version) -> std::cmp::Ordering {
@@ -127,6 +138,28 @@ mod tests {
             for (j, b) in v.iter().enumerate() {
                 assert_eq!(a.cmp(b), i.cmp(&j), "{} vs {}", chain[i], chain[j]);
             }
+        }
+    }
+
+    #[test]
+    fn version_compiled_in() {
+        let ok = |package, chosen, want: &str| assert_eq!(app_version(package, chosen).as_deref(), Ok(want), "{package} {chosen:?}");
+        ok("0.1.0", None, "0.1.0");
+        ok("0.1.0", Some(""), "0.1.0");
+        ok("0.1.0", Some("0.1.0"), "0.1.0");
+        ok("0.1.0", Some("0.1.0-beta.3"), "0.1.0-beta.3");
+        ok("1.2.3", Some("1.2.3-beta.1.alpha.2"), "1.2.3-beta.1.alpha.2");
+        for (package, chosen, message) in [
+            ("0.1.0", Some("0.1.0-rc1"), "is not X.Y.Z"),
+            ("0.1.0", Some("v0.1.0"), "is not X.Y.Z"),
+            ("0.1.0", Some(" "), "is not X.Y.Z"),
+            ("0.1.0", Some("9.9.9"), "does not match version 0.1.0"),
+            ("0.1.0", Some("0.1.1-beta.1"), "does not match version 0.1.0"),
+            ("0.1", None, "is not X.Y.Z"),
+            ("0.1.0-beta.1", None, "does not match"),
+        ] {
+            let e = app_version(package, chosen).unwrap_err();
+            assert!(e.contains(message), "{package} {chosen:?}: {e}");
         }
     }
 

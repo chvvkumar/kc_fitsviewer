@@ -1,6 +1,7 @@
 //! User settings in a flat `key = value` subset of TOML, hand-parsed.
 //! Loading never fails: anything missing or invalid falls back to the default.
 
+use crate::version::Version;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -17,10 +18,11 @@ pub struct Settings {
     /// `stable`, `beta` or `alpha`; empty follows the running build. Kept as written: the update
     /// check validates it.
     pub update_channel: String,
-    /// Unix seconds of the last update check; 0 = never.
+    /// Unix seconds the next update check is counted from: the last answer, or 23 hours before
+    /// the last attempt without one; 0 = never.
     pub update_checked: u64,
-    /// Version the last check found; empty = none. Validated where it is used.
-    pub update_found: String,
+    /// Newest version a check found. Text that is not a version does not load.
+    pub update_found: Option<Version>,
 }
 
 impl Default for Settings {
@@ -35,7 +37,7 @@ impl Default for Settings {
             update_check: true,
             update_channel: String::new(),
             update_checked: 0,
-            update_found: String::new(),
+            update_found: None,
         }
     }
 }
@@ -146,7 +148,7 @@ pub fn load_from(path: &Path) -> Settings {
             "update_checked" => s.update_checked = v.parse().unwrap_or(s.update_checked),
             // A value that is not a string stays as written, so the viewer can say it is not a channel.
             "update_channel" => s.update_channel = parse_string(v).unwrap_or_else(|| v.chars().filter(|c| !c.is_control()).collect()),
-            "update_found" => s.update_found = parse_string(v).unwrap_or_default(),
+            "update_found" => s.update_found = parse_string(v).and_then(|f| Version::parse(&f)),
             _ => {}
         }
     }
@@ -165,7 +167,7 @@ impl Settings {
             self.maximized,
             self.update_check,
             self.update_checked,
-            quote(&self.update_found)
+            quote(&self.update_found.map_or(String::new(), |v| v.to_string()))
         );
         if !self.update_channel.is_empty() {
             t += &format!("update_channel = {}\n", quote(&self.update_channel));
@@ -220,7 +222,7 @@ mod tests {
             update_check: false,
             update_channel: "beta".into(),
             update_checked: 1_800_000_000,
-            update_found: "1.2.0-beta.3".into(),
+            update_found: Version::parse("1.2.0-beta.3"),
         };
         s.save_to(&p).unwrap();
         assert_eq!(load_from(&p), s);
@@ -248,12 +250,12 @@ mod tests {
         let d = tmpdir("up");
         let p = d.join("kcfits.toml");
         let def = Settings::default();
-        assert_eq!((def.update_check, def.update_channel.as_str(), def.update_checked, def.update_found.as_str()), (true, "", 0, ""));
+        assert_eq!((def.update_check, def.update_channel.as_str(), def.update_checked, def.update_found), (true, "", 0, None));
         std::fs::write(&p, "update_check = no\nupdate_checked = -3\nupdate_checked = soon\nupdate_found = 1.2.3\nupdate_found = \"a\"b\"\n").unwrap();
         assert_eq!(load_from(&p), def);
         std::fs::write(&p, "update_check = false\nupdate_checked = 17\nupdate_channel = \"alpha\"\nupdate_found = \"2.0.0\"\n").unwrap();
         let s = load_from(&p);
-        assert_eq!((s.update_check, s.update_channel.as_str(), s.update_checked, s.update_found.as_str()), (false, "alpha", 17, "2.0.0"));
+        assert_eq!((s.update_check, s.update_channel.as_str(), s.update_checked, s.update_found), (false, "alpha", 17, Version::parse("2.0.0")));
         // Not a channel, quoted or not: kept, survives a save, and the update check reports it.
         for (written, kept) in [("\"nightly\"", "nightly"), ("beta", "beta"), ("7", "7"), ("\"a\\\\b\\\"c\"", "a\\b\"c"), ("\"x", "\"x")] {
             std::fs::write(&p, format!("update_channel = {written}\n")).unwrap();
@@ -262,8 +264,14 @@ mod tests {
             s.save_to(&p).unwrap();
             assert_eq!(load_from(&p), s, "{written}");
         }
-        Settings { update_found: "\"; rm".into(), ..def.clone() }.save_to(&p).unwrap();
-        assert_eq!(load_from(&p).update_found, "\"; rm");
+        // A found version that is not one never loads, and none is written as empty.
+        for bad in ["\"\"", "\"v2.0.0\"", "\"2.0\"", "\"2.0.0 \"", "\"2.0.0-rc1\"", "\"https://example.com/x\"", "2.0.0", "\"a\\\"; rm\""] {
+            std::fs::write(&p, format!("update_found = {bad}\n")).unwrap();
+            assert_eq!(load_from(&p).update_found, None, "{bad}");
+        }
+        def.save_to(&p).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("update_found = \"\"\n"));
+        assert_eq!(load_from(&p), def);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

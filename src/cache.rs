@@ -130,7 +130,7 @@ const SCAN_THREADS: usize = 2;
 pub const PREVIEW_FACTOR: usize = 4;
 pub const PREVIEW_FACTOR_SMALL: usize = 8;
 
-pub const IMAGE_EXTENSIONS: [&str; 4] = ["fits", "fit", "fts", "xisf"];
+pub const IMAGE_EXTENSIONS: [&str; 5] = ["fits", "fit", "fts", "fz", "xisf"];
 
 pub fn is_image(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))

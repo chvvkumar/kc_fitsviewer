@@ -3,7 +3,7 @@
 
 use crate::folder_list::{Action, FolderList, Row};
 use eframe::egui::{
-    self, text::LayoutJob, Align2, Color32, ColorImage, FontId, Key, Painter, Pos2, Rect, Response, Sense, TextFormat,
+    self, Align2, Color32, ColorImage, FontId, Key, Painter, Pos2, Rect, Response, Sense,
     TextureFilter, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use kcfits::cache::{
@@ -33,8 +33,6 @@ const BACKGROUND: Color32 = Color32::from_gray(18);
 const TEXT: Color32 = Color32::from_gray(190);
 const REJECTED_TEXT: Color32 = Color32::from_rgb(240, 130, 100);
 /// Background deviation from the filter group, in percent, past which the status line flags it.
-const BG_WARN_PCT: f32 = 15.0;
-const BG_WARN_TEXT: Color32 = Color32::from_rgb(255, 200, 60);
 /// Largest zoom, as a multiple of 100% (one image pixel per physical screen pixel).
 const MAX_ZOOM: f32 = 8.0;
 /// Zoom step for `+` / `-`.
@@ -1737,6 +1735,8 @@ impl Viewer {
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
             self.open(&path);
+            // Explorer keeps keyboard focus after a drop; take it so the arrow keys work at once
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
         if self.files.is_empty() {
             return pointer;
@@ -2160,47 +2160,24 @@ impl Viewer {
         self.last_pass = now;
     }
 
-    /// Background median of `median`'s file against the median of medians of its filter group
-    /// (frames scanned so far, at least 3), in percent. Green for colour frames.
-    fn bg_delta(&self, filter: &str, median: u16) -> Option<f32> {
-        let mut m: Vec<u16> = self.files.iter().filter(|e| e.filter == filter).filter_map(|e| self.stats_of(&e.path)).map(|s| s[1].0).collect();
-        if m.len() < 3 {
-            return None;
-        }
-        let mid = m.len() / 2;
-        let group = *m.select_nth_unstable(mid).1 as f32;
-        (group > 0.0).then(|| (median as f32 - group) / group * 100.0)
-    }
-
-    /// Status line pieces and their colours.
-    fn status(&self) -> Vec<(String, Color32)> {
-        let base = if self.rejected_mode { REJECTED_TEXT } else { TEXT };
-        let mut parts = Vec::new();
+    /// Status line: the text at the left edge, and the text at the right edge (scan progress, then
+    /// filter and position).
+    fn status(&self) -> (String, String) {
         let mut s = if self.rejected_mode { "REJECTED VIEW   ".to_string() } else { String::new() };
         let Some(entry) = self.files.get(self.current) else {
             if self.tree.is_some() {
                 s += &format!("no frames{}   ", self.folder_status());
             }
-            return vec![(s + &self.notice, base)];
+            return (s + &self.notice, String::new());
         };
-        let (start, end) = self.group();
-        let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
-        let group = if entry.filter.is_empty() { String::new() } else { format!("{} ", entry.filter) };
-        s += &format!("{name}   {group}{}/{}   [{}/{}]", self.current - start + 1, end - start, self.current + 1, self.files.len());
+        s += &entry.path.file_name().unwrap_or_default().to_string_lossy();
         s += &self.folder_status();
-        // Green channel for colour frames; mono repeats its one plane.
-        if let Some([_, (median, mad), _]) = self.stats_of(&entry.path) {
-            s += &format!("   bg {median} \u{00b1}{mad}");
-            if let Some(d) = self.bg_delta(&entry.filter, median) {
-                parts.push((std::mem::take(&mut s), base));
-                parts.push((format!(" ({d:+.0}%)"), if d.abs() > BG_WARN_PCT { BG_WARN_TEXT } else { base }));
-            }
-        } else if let Some(e) = self.errors.get(&entry.path) {
+        if let Some(e) = self.errors.get(&entry.path) {
             s += &format!("   cannot show: {e}");
-        } else {
+        } else if self.stats_of(&entry.path).is_none() {
             s += "   loading";
         }
-        s += &format!("   {:.0}%{}", self.zoom_pct, if self.view.is_none() { " fit" } else { "" });
+        s += &format!("   zoom {:.0}%", self.zoom_pct);
         if self.keep_view {
             s += "   KEEP";
         }
@@ -2215,10 +2192,6 @@ impl Viewer {
         if self.headers.is_some() {
             s += "   reading headers";
         }
-        let (done, total) = self.loader.scan_progress();
-        if done < total {
-            s += &format!("   scan {done}/{total}");
-        }
         if !self.by_filter {
             s += "   time order";
         }
@@ -2226,8 +2199,11 @@ impl Viewer {
             s += "   ";
             s += &self.notice;
         }
-        parts.push((s, base));
-        parts
+        let (start, end) = self.group();
+        let (done, total) = self.loader.scan_progress();
+        let scan = if done < total { format!("scan {done}/{total}   ") } else { String::new() };
+        let group = if entry.filter.is_empty() { String::new() } else { format!("{} ", entry.filter) };
+        (s, format!("{scan}{group}{}/{}   [{}/{}]", self.current - start + 1, end - start, self.current + 1, self.files.len()))
     }
 
     /// `   folder 3/14+  rel\path` after a folder open (`+` while the walk runs; `-` for a folder
@@ -2350,13 +2326,13 @@ impl eframe::App for Viewer {
             let painter = ui.painter().with_clip_rect(area);
             self.draw_image(&painter, &resp, area, pointer);
             let painter = ui.painter();
-            let status = Pos2::new(full.left() + 8.0, full.bottom() - STATUS_HEIGHT / 2.0);
-            let mut job = LayoutJob::default();
-            for (text, color) in self.status() {
-                job.append(&text, 0.0, TextFormat::simple(FontId::monospace(13.0), color));
-            }
-            let galley = painter.layout_job(job);
-            painter.galley(status - Vec2::new(0.0, galley.size().y / 2.0), galley, TEXT);
+            let (left, right) = self.status();
+            let colour = if self.rejected_mode { REJECTED_TEXT } else { TEXT };
+            let y = full.bottom() - STATUS_HEIGHT / 2.0;
+            let taken = painter.text(Pos2::new(full.right() - 8.0, y), Align2::RIGHT_CENTER, right, FontId::monospace(13.0), colour);
+            // a long file name is clipped where the right-hand text starts
+            let room = Rect::from_min_max(Pos2::new(full.left(), area.bottom()), Pos2::new(taken.left() - 16.0, full.bottom()));
+            painter.with_clip_rect(room).text(Pos2::new(full.left() + 8.0, y), Align2::LEFT_CENTER, left, FontId::monospace(13.0), colour);
             if self.info {
                 if let Some(text) = self.info_text() {
                     overlay(painter, area.left_top() + Vec2::splat(10.0), Align2::LEFT_TOP, text);
@@ -3178,14 +3154,14 @@ mod tests {
         assert!(!v.stretch_on);
         v.pick_shown();
         assert!(v.shown_id > id && v.shown.as_ref().unwrap().stretch.is_none());
-        let status = || v.status().into_iter().map(|(s, _)| s).collect::<String>();
-        assert!(status().contains("NO STRETCH") && status().contains("bg "), "{}", status());
+        let status = || v.status().0;
+        assert!(status().contains("NO STRETCH") && status().contains("zoom "), "{}", status());
         v.press(vec![Once::Lock]);
         assert!(v.lock.is_none() && v.notice.contains("auto-stretch is off"), "{}", v.notice);
         v.go(1);
         assert!(!v.stretch_on, "off for every frame until toggled");
         v.press(vec![Once::Stretch]);
-        assert!(v.stretch_on && !v.status().iter().any(|(s, _)| s.contains("NO STRETCH")));
+        assert!(v.stretch_on && !v.status().0.contains("NO STRETCH"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

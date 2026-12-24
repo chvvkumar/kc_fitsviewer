@@ -1,0 +1,100 @@
+# Rules for where a pull request may come from and what it may change.
+#
+# pull_request_target runs the copy of this file on the default branch, with a token of the base
+# repository, also for pull requests from forks. For that reason this workflow must never check
+# out or run code from the pull request: it reads the event payload and the REST API only, and
+# every value taken from the event reaches the scripts through env, never by interpolation.
+#
+# The job names are listed as required status checks in the branch rulesets.
+name: Guard
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+    branches: [snd, dev, main]
+
+permissions: {}
+
+jobs:
+  source:
+    name: "Guard: source branch"
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Promotion order snd > dev > main
+        env:
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.base_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          case "$BASE" in
+            main) want=dev ;;
+            dev) want=snd ;;
+            snd)
+              echo "Pull requests into snd may come from any branch."
+              exit 0
+              ;;
+            *)
+              echo "::error::Unexpected base branch."
+              exit 1
+              ;;
+          esac
+          if [ "$HEAD_REPO" = "$REPO" ] && [ "$HEAD_REF" = "$want" ]; then
+            echo "Source branch accepted."
+            exit 0
+          fi
+          echo "::error::Pull requests into $BASE are accepted only from the $want branch of $REPO. Open the pull request against snd."
+          exit 1
+
+  paths:
+    name: "Guard: workflow files"
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write # read the changed files, post one comment
+    steps:
+      - name: Files under .github/ are changed by the maintainer only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ -n "$AUTHOR" ] && [ "$AUTHOR" = "$OWNER" ]; then
+            echo "Pull request by the repository owner."
+            exit 0
+          fi
+
+          # Any API error stops the script here and fails the job.
+          expected=$(gh api "repos/$REPO/pulls/$PR" --jq '.changed_files')
+          # One line per file: new path, tab, old path of a renamed file.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+            --jq '.[] | "\(.filename)\t\(.previous_filename // "")"')
+          listed=$(grep -c '' <<<"$files" || true)
+          # The files endpoint returns at most 3000 entries. A list that is not complete is refused.
+          if [ -z "$files" ] || [ "$listed" -ne "$expected" ]; then
+            echo "::error::Could not list all changed files ($listed of $expected). Split the pull request."
+            exit 1
+          fi
+
+          tab=$(printf '\t')
+          if ! grep -qE "(^|$tab)\.github/" <<<"$files"; then
+            echo "No changed file under .github/."
+            exit 0
+          fi
+
+          marker='<!-- guard-workflow-files -->'
+          text='This pull request changes files under `.github/`. Only the maintainer changes workflow and repository configuration files. Remove those files from the pull request. If the change is needed, describe it in an issue.'
+          # One comment per pull request. Posting is best effort (the token is read-only for some
+          # bot authors); the job fails either way.
+          already=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+            --jq "[.[] | select(.body | startswith(\"$marker\"))] | length" | awk '{s+=$1} END {print s+0}') || already=0
+          if [ "$already" -eq 0 ]; then
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -f body="$marker
+          $text" --silent || echo "::warning::Could not post the explanation comment."
+          fi
+          echo "::error::Files under .github/ can only be changed by the maintainer."
+          exit 1

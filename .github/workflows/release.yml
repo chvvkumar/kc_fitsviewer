@@ -1,0 +1,91 @@
+# Builds and publishes a release for every push to snd (alpha), dev (pre-release) and main (stable).
+# Everything happens in one job: a tag created with the workflow token does not start other
+# workflows. The tag and the release are created together in the last step, after tests and
+# build passed, so a failed run leaves no tag behind.
+name: Release
+
+on:
+  push:
+    branches: [snd, dev, main]
+
+permissions:
+  contents: read
+
+# One release at a time per branch, so two pushes cannot claim the same version number.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    # Runner for release builds. Change the label here to move releases to another runner.
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the tag and the release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Pushes that touch documentation only do not release. Anything unclear counts as a release.
+      - name: Detect documentation-only push
+        id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          release=true
+          if [[ $BEFORE =~ ^[0-9a-f]{40,64}$ && ! $BEFORE =~ ^0+$ ]] &&
+            files=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" --) && [ -n "$files" ]; then
+            if ! grep -qvE '^(README\.md|CONTRIBUTING\.md|LICENSE[^/]*|docs/.*)$' <<<"$files"; then
+              release=false
+              echo "Only documentation changed: no release."
+            fi
+          fi
+          echo "release=$release" >>"$GITHUB_OUTPUT"
+
+      - name: Compute version
+        id: version
+        if: steps.changes.outputs.release == 'true'
+        run: |
+          git fetch --tags --force --quiet origin
+          version=$(bash .github/scripts/next-version.sh "$GITHUB_REF_NAME")
+          echo "Releasing $version"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "KCFITS_VERSION=$version" >>"$GITHUB_ENV"
+
+      - name: Test
+        if: steps.changes.outputs.release == 'true'
+        run: cargo test --locked
+
+      - name: Build release
+        if: steps.changes.outputs.release == 'true'
+        run: cargo build --release --locked
+
+      - name: Checksum
+        if: steps.changes.outputs.release == 'true'
+        working-directory: target/release
+        run: |
+          hash=$(sha256sum kcfits.exe | cut -c1-64)
+          printf '%s  kcfits.exe\n' "$hash" >kcfits.exe.sha256
+          cat kcfits.exe.sha256
+
+      # gh creates a draft, uploads the files, then publishes; the tag appears on publish.
+      - name: Create tag and release
+        if: steps.changes.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          flags=(--target "$GITHUB_SHA" --title "KCFITS Viewer $VERSION" --generate-notes)
+          if [[ $VERSION == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          else
+            flags+=(--latest)
+          fi
+          gh release create "v$VERSION" "${flags[@]}" \
+            target/release/kcfits.exe target/release/kcfits.exe.sha256

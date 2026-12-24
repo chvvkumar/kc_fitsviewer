@@ -1,0 +1,84 @@
+# Checks for pull requests into snd, dev and main.
+# The job names are listed as required status checks in the branch rulesets: do not rename them
+# without updating the rulesets. There are no path filters on purpose: a required check that is
+# skipped by a filter never reports and blocks the merge.
+name: Pull request checks
+
+on:
+  pull_request:
+    branches: [snd, dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Build and test
+    # Runner for the Windows build. Change the label here to move this job.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version script self-test (Windows)
+        shell: bash
+        run: bash .github/scripts/next-version.sh --self-test
+      - name: Test
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+
+  audit:
+    name: Cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit Cargo.lock
+        run: cargo audit
+
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+
+  version-script:
+    name: Version script self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/next-version.sh --self-test
+
+  version-check:
+    name: Version check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Runs for every target so the check always reports; only main has a rule to enforce.
+      - name: Cargo version is a new stable version
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ "$BASE" != main ]; then
+            echo "Not a pull request into main: nothing to check."
+            exit 0
+          fi
+          git fetch --tags --force --quiet origin
+          version=$(bash .github/scripts/next-version.sh check-main)
+          echo "Merging this pull request releases $version."

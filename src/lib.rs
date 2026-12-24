@@ -8,3 +8,5 @@ pub mod settings;
 pub mod single;
 pub mod watch;
 pub mod tree;
+pub mod update;
+pub mod version;

@@ -15,6 +15,7 @@ use kcfits::decode::{read_header, Header};
 use kcfits::pipeline::{debayer_crop, linear_curve, par_chunks, render, render_rgb_with, stf_curve, Image};
 use kcfits::settings::{self, Settings};
 use kcfits::tree::{self, Event as WalkEvent, Folder};
+use kcfits::update::{self, Channel, Version};
 use kcfits::watch::{self, Change, Watcher};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -32,6 +33,8 @@ const STATUS_HEIGHT: f32 = 22.0;
 const BACKGROUND: Color32 = Color32::from_gray(18);
 const TEXT: Color32 = Color32::from_gray(190);
 const REJECTED_TEXT: Color32 = Color32::from_rgb(240, 130, 100);
+/// The update flag in the status line.
+const UPDATE_TEXT: Color32 = Color32::from_rgb(110, 190, 255);
 /// Background deviation from the filter group, in percent, past which the status line flags it.
 /// Largest zoom, as a multiple of 100% (one image pixel per physical screen pixel).
 const MAX_ZOOM: f32 = 8.0;
@@ -75,6 +78,7 @@ const KEYS: &[(&str, &str)] = &[
     ("F3", "timing HUD"),
     ("F5", "re-read the folder and the folder tree"),
     ("F11", "full screen"),
+    ("U", "open the page of the available update"),
     ("Esc", "close the folder list, leave full screen, or quit"),
 ];
 
@@ -101,6 +105,7 @@ enum Once {
     LastFolder,
     FirstFolder,
     FolderList,
+    Update,
 }
 
 /// Key, whether Ctrl is held, and the action.
@@ -124,6 +129,7 @@ const ONCE_KEYS: &[(Key, bool, Once)] = &[
     (Key::PageDown, true, Once::LastFolder),
     (Key::PageUp, true, Once::FirstFolder),
     (Key::F, false, Once::FolderList),
+    (Key::U, false, Once::Update),
 ];
 
 /// Actions of this pass's key presses, in order. Key-repeat events are ignored, so holding a key
@@ -175,6 +181,7 @@ pub fn run(startup: Startup) -> Result<(), String> {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             let mut viewer = Viewer::new(cc.egui_ctx.clone(), settings, config);
             viewer.incoming = incoming;
+            viewer.check_for_update();
             if let Some(path) = &path {
                 viewer.open(path);
             }
@@ -762,6 +769,16 @@ struct Viewer {
     view_dims: Option<(usize, usize)>,
     /// Pixel size the fit copies are made for.
     screen: (usize, usize),
+    /// Release channel the update check follows.
+    channel: Channel,
+    /// A newer version is out: the status line flags it and U opens its page.
+    update: Option<Version>,
+    /// Answer of the update check running in the background.
+    update_rx: Option<Receiver<Result<Option<Version>, String>>>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 impl Viewer {
@@ -778,6 +795,10 @@ impl Viewer {
         let (saved_tx, saved) = channel();
         let (c, n) = (ctx.clone(), notes_tx.clone());
         std::thread::spawn(move || settings_saver(config, save_rx, saved_tx, n, c));
+        let (channel, bad_channel) = update::effective_channel(&settings.update_channel, &update::running());
+        if bad_channel {
+            let _ = notes_tx.send("update_channel in kcfits.toml is not stable, beta or alpha; following this build's channel".into());
+        }
         let c = ctx.clone();
         std::thread::spawn(move || {
             if let Some(note) = stale_registration() {
@@ -827,7 +848,6 @@ impl Viewer {
             folder_jobs,
             found,
             keep_view: settings.keep_view,
-            settings,
             save_seq: 0,
             saver,
             saved,
@@ -859,7 +879,42 @@ impl Viewer {
             prepared: HashMap::new(),
             view_dims: None,
             screen: (3840, 2160),
+            channel,
+            update: update::pending(&settings.update_found, channel, &update::running()),
+            update_rx: None,
+            settings,
         }
+    }
+
+    /// Starts the daily update check in the background when it is due. Nothing waits for it: a
+    /// check still running when the viewer closes ends with the process.
+    fn check_for_update(&mut self) {
+        if !self.settings.update_check || !update::due(unix_now(), self.settings.update_checked) {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.update_rx = Some(rx);
+        let (channel, ctx) = (self.channel, self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check(channel));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Records the answer of the update check. A failed check is silent and tried again an hour
+    /// later at the earliest; it keeps the update already known.
+    fn receive_update(&mut self) {
+        let Some(result) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.update_rx = None;
+        match result {
+            Ok(found) => {
+                self.settings.update_checked = unix_now();
+                self.settings.update_found = found.map_or(String::new(), |v| v.to_string());
+                self.update = update::pending(&self.settings.update_found, self.channel, &update::running());
+            }
+            Err(_) => self.settings.update_checked = update::after_failure(unix_now()),
+        }
+        self.save_settings();
     }
 
     /// Opens a file (its folder only), or a folder and every image folder under it, with no Bayer
@@ -1637,6 +1692,7 @@ impl Viewer {
         if let Some(note) = self.notes.try_iter().last() {
             self.notice = note;
         }
+        self.receive_update();
         while let Ok(msg) = self.loader.results.try_recv() {
             let (path, result) = match msg {
                 Msg::Frame(gen, path, result) if gen == self.folder_gen => (path, result),
@@ -1834,6 +1890,12 @@ impl Viewer {
             Once::Undo => self.undo(),
             Once::ToggleView => self.toggle_view(),
             Once::Stretch => self.stretch_on = !self.stretch_on,
+            // The address holds nothing but the parsed version.
+            Once::Update => {
+                if let Some(v) = &self.update {
+                    ctx.open_url(egui::OpenUrl::new_tab(update::release_url(v)));
+                }
+            }
             // The rest act on the list.
             _ if self.files.is_empty() => {}
             Once::Bayer => self.cycle_bayer(),
@@ -2160,15 +2222,28 @@ impl Viewer {
         self.last_pass = now;
     }
 
-    /// Status line: the text at the left edge, and the text at the right edge (scan progress, then
-    /// filter and position).
-    fn status(&self) -> (String, String) {
+    /// Appends the update flag to `s` between `lead` and `trail`; returns its byte range in `s`,
+    /// empty when no update is known.
+    fn update_flag(&self, s: &mut String, lead: &str, trail: &str) -> std::ops::Range<usize> {
+        let Some(v) = &self.update else { return 0..0 };
+        *s += lead;
+        let start = s.len();
+        *s += &format!("update {v} (U)");
+        let flag = start..s.len();
+        *s += trail;
+        flag
+    }
+
+    /// Status line: the text at the left edge, the byte range of it drawn in the update colour,
+    /// and the text at the right edge (scan progress, then filter and position).
+    fn status(&self) -> (String, std::ops::Range<usize>, String) {
         let mut s = if self.rejected_mode { "REJECTED VIEW   ".to_string() } else { String::new() };
         let Some(entry) = self.files.get(self.current) else {
             if self.tree.is_some() {
                 s += &format!("no frames{}   ", self.folder_status());
             }
-            return (s + &self.notice, String::new());
+            let flag = self.update_flag(&mut s, "", "   ");
+            return (s + &self.notice, flag, String::new());
         };
         s += &entry.path.file_name().unwrap_or_default().to_string_lossy();
         s += &self.folder_status();
@@ -2195,6 +2270,7 @@ impl Viewer {
         if !self.by_filter {
             s += "   time order";
         }
+        let flag = self.update_flag(&mut s, "   ", "");
         if !self.notice.is_empty() {
             s += "   ";
             s += &self.notice;
@@ -2203,7 +2279,7 @@ impl Viewer {
         let (done, total) = self.loader.scan_progress();
         let scan = if done < total { format!("scan {done}/{total}   ") } else { String::new() };
         let group = if entry.filter.is_empty() { String::new() } else { format!("{} ", entry.filter) };
-        (s, format!("{scan}{group}{}/{}   [{}/{}]", self.current - start + 1, end - start, self.current + 1, self.files.len()))
+        (s, flag, format!("{scan}{group}{}/{}   [{}/{}]", self.current - start + 1, end - start, self.current + 1, self.files.len()))
     }
 
     /// `   folder 3/14+  rel\path` after a folder open (`+` while the walk runs; `-` for a folder
@@ -2326,13 +2402,18 @@ impl eframe::App for Viewer {
             let painter = ui.painter().with_clip_rect(area);
             self.draw_image(&painter, &resp, area, pointer);
             let painter = ui.painter();
-            let (left, right) = self.status();
+            let (left, flag, right) = self.status();
             let colour = if self.rejected_mode { REJECTED_TEXT } else { TEXT };
             let y = full.bottom() - STATUS_HEIGHT / 2.0;
             let taken = painter.text(Pos2::new(full.right() - 8.0, y), Align2::RIGHT_CENTER, right, FontId::monospace(13.0), colour);
             // a long file name is clipped where the right-hand text starts
             let room = Rect::from_min_max(Pos2::new(full.left(), area.bottom()), Pos2::new(taken.left() - 16.0, full.bottom()));
-            painter.with_clip_rect(room).text(Pos2::new(full.left() + 8.0, y), Align2::LEFT_CENTER, left, FontId::monospace(13.0), colour);
+            let mut job = egui::text::LayoutJob::default();
+            for (part, colour) in [(&left[..flag.start], colour), (&left[flag.clone()], UPDATE_TEXT), (&left[flag.end..], colour)] {
+                job.append(part, 0.0, egui::TextFormat::simple(FontId::monospace(13.0), colour));
+            }
+            let galley = painter.layout_job(job);
+            painter.with_clip_rect(room).galley(Pos2::new(full.left() + 8.0, y - galley.size().y / 2.0), galley, colour);
             if self.info {
                 if let Some(text) = self.info_text() {
                     overlay(painter, area.left_top() + Vec2::splat(10.0), Align2::LEFT_TOP, text);
@@ -3135,6 +3216,56 @@ mod tests {
         assert!(!v.pointer_allowed(false, t), "the pass the list closes");
         assert!(!v.pointer_allowed(false, t + Duration::from_millis(200)), "second click of a double-click");
         assert!(v.pointer_allowed(false, t + Duration::from_secs(1)));
+    }
+
+    /// The flag comes from the stored version alone, U acts once per press and opens only the page
+    /// built from that version, and the answer of a check is stored for the next start.
+    #[test]
+    fn update_flag_key_and_check_result() {
+        let key = |repeat| egui::Event::Key { key: Key::U, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+        assert_eq!(once_presses(&[key(false), key(true)]), vec![Once::Update]);
+        let opened = |v: &Viewer| {
+            v.ctx.output(|o| o.commands.iter().filter_map(|c| if let egui::OutputCommand::OpenUrl(u) = c { Some(u.url.clone()) } else { None }).collect::<Vec<_>>())
+        };
+        let mut v = viewer(Vec::new(), 0);
+        assert!(v.update.is_none() && v.update_rx.is_none(), "no check starts on its own in a test");
+        v.press(vec![Once::Update]);
+        assert!(opened(&v).is_empty() && v.status().1.is_empty() && !v.status().0.contains("update"));
+
+        let (tx, rx) = channel();
+        v.update_rx = Some(rx);
+        tx.send(Ok(Version::parse("999.0.0"))).unwrap();
+        v.receive_update();
+        assert!(v.update_rx.is_none() && v.settings.update_found == "999.0.0" && v.settings.update_checked > 1_700_000_000);
+        let (left, flag, _) = v.status();
+        assert_eq!(&left[flag], "update 999.0.0 (U)");
+        v.press(vec![Once::Update]);
+        assert_eq!(opened(&v), ["https://github.com/chvvkumar/kc_fitsviewer/releases/tag/v999.0.0"]);
+        v.files = vec![entry("a.fits", "L", "")];
+        v.notice = "note".into();
+        let (left, flag, _) = v.status();
+        assert!(left.ends_with("   update 999.0.0 (U)   note") && &left[flag] == "update 999.0.0 (U)", "{left}");
+
+        // A failed check keeps the flag and asks again in an hour; an answer with nothing newer clears it.
+        let (tx, rx) = channel();
+        v.update_rx = Some(rx);
+        tx.send(Err("offline".into())).unwrap();
+        v.receive_update();
+        let since = unix_now() - v.settings.update_checked;
+        assert!(v.update.is_some() && v.settings.update_found == "999.0.0" && (update::INTERVAL - update::RETRY..update::INTERVAL).contains(&since));
+        let (tx, rx) = channel();
+        v.update_rx = Some(rx);
+        tx.send(Ok(Some(update::running()))).unwrap();
+        v.receive_update();
+        assert!(v.update.is_none() && v.settings.update_found == update::VERSION);
+
+        // At start: a stored newer version is flagged before any check; a bad channel falls back with a notice.
+        let config = std::env::temp_dir().join(format!("kcfits-app-test-update-{}.toml", std::process::id()));
+        let stored = Settings { update_found: "999.0.0".into(), update_channel: "nightly".into(), ..Settings::default() };
+        let mut v = Viewer::new(egui::Context::default(), stored, config);
+        assert!(v.update == Version::parse("999.0.0") && v.channel == update::running().channel());
+        v.receive();
+        assert!(v.notice.contains("update_channel"), "{}", v.notice);
     }
 
     /// A toggles auto-stretch once per press. Off: the frame is drawn again from memory with no

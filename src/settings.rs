@@ -13,6 +13,14 @@ pub struct Settings {
     /// x, y, width, height.
     pub window: Option<[f32; 4]>,
     pub maximized: bool,
+    pub update_check: bool,
+    /// `stable`, `beta` or `alpha`; empty follows the running build. Kept as written: the update
+    /// check validates it.
+    pub update_channel: String,
+    /// Unix seconds of the last update check; 0 = never.
+    pub update_checked: u64,
+    /// Version the last check found; empty = none. Validated where it is used.
+    pub update_found: String,
 }
 
 impl Default for Settings {
@@ -24,6 +32,10 @@ impl Default for Settings {
             ram_budget_mb: 0,
             window: None,
             maximized: false,
+            update_check: true,
+            update_channel: String::new(),
+            update_checked: 0,
+            update_found: String::new(),
         }
     }
 }
@@ -130,6 +142,11 @@ pub fn load_from(path: &Path) -> Settings {
                 }
             }
             "window" => s.window = parse_window(v),
+            "update_check" => s.update_check = v.parse().unwrap_or(s.update_check),
+            "update_checked" => s.update_checked = v.parse().unwrap_or(s.update_checked),
+            // A value that is not a string stays as written, so the viewer can say it is not a channel.
+            "update_channel" => s.update_channel = parse_string(v).unwrap_or_else(|| v.chars().filter(|c| !c.is_control()).collect()),
+            "update_found" => s.update_found = parse_string(v).unwrap_or_default(),
             _ => {}
         }
     }
@@ -140,13 +157,19 @@ impl Settings {
     /// Write to a uniquely named temp file in the same folder, flush it to disk, then rename over the target.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         let mut t = format!(
-            "keep_view = {}\nbayer_default = {}\nrejected_dir = {}\nram_budget_mb = {}\nmaximized = {}\n",
+            "keep_view = {}\nbayer_default = {}\nrejected_dir = {}\nram_budget_mb = {}\nmaximized = {}\nupdate_check = {}\nupdate_checked = {}\nupdate_found = {}\n",
             self.keep_view,
             quote(&self.bayer_default),
             quote(&self.rejected_dir),
             self.ram_budget_mb,
-            self.maximized
+            self.maximized,
+            self.update_check,
+            self.update_checked,
+            quote(&self.update_found)
         );
+        if !self.update_channel.is_empty() {
+            t += &format!("update_channel = {}\n", quote(&self.update_channel));
+        }
         if let Some(w) = self.window {
             t += &format!("window = [{:?}, {:?}, {:?}, {:?}]\n", w[0], w[1], w[2], w[3]);
         }
@@ -194,6 +217,10 @@ mod tests {
             ram_budget_mb: 4096,
             window: Some([10.5, 20.0, 1280.0, 720.0]),
             maximized: true,
+            update_check: false,
+            update_channel: "beta".into(),
+            update_checked: 1_800_000_000,
+            update_found: "1.2.0-beta.3".into(),
         };
         s.save_to(&p).unwrap();
         assert_eq!(load_from(&p), s);
@@ -211,6 +238,32 @@ mod tests {
         assert_eq!(load_from(&p), Settings::default());
         std::fs::write(&p, "\u{0}\u{1}junk\nkeep_view = maybe\nram_budget_mb = -5\nwindow = [1,2]\nwindow = [a,b,c,d]\nbayer_default = 7\nunknown = 1\n=\n[table]\n").unwrap();
         assert_eq!(load_from(&p), Settings::default());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The update keys never fail a load. The channel and the found version are kept as text and
+    /// judged by the update check; a bad flag or time keeps its default.
+    #[test]
+    fn update_keys() {
+        let d = tmpdir("up");
+        let p = d.join("kcfits.toml");
+        let def = Settings::default();
+        assert_eq!((def.update_check, def.update_channel.as_str(), def.update_checked, def.update_found.as_str()), (true, "", 0, ""));
+        std::fs::write(&p, "update_check = no\nupdate_checked = -3\nupdate_checked = soon\nupdate_found = 1.2.3\nupdate_found = \"a\"b\"\n").unwrap();
+        assert_eq!(load_from(&p), def);
+        std::fs::write(&p, "update_check = false\nupdate_checked = 17\nupdate_channel = \"alpha\"\nupdate_found = \"2.0.0\"\n").unwrap();
+        let s = load_from(&p);
+        assert_eq!((s.update_check, s.update_channel.as_str(), s.update_checked, s.update_found.as_str()), (false, "alpha", 17, "2.0.0"));
+        // Not a channel, quoted or not: kept, survives a save, and the update check reports it.
+        for (written, kept) in [("\"nightly\"", "nightly"), ("beta", "beta"), ("7", "7"), ("\"a\\\\b\\\"c\"", "a\\b\"c"), ("\"x", "\"x")] {
+            std::fs::write(&p, format!("update_channel = {written}\n")).unwrap();
+            let s = load_from(&p);
+            assert_eq!(s.update_channel, kept, "{written}");
+            s.save_to(&p).unwrap();
+            assert_eq!(load_from(&p), s, "{written}");
+        }
+        Settings { update_found: "\"; rm".into(), ..def.clone() }.save_to(&p).unwrap();
+        assert_eq!(load_from(&p).update_found, "\"; rm");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

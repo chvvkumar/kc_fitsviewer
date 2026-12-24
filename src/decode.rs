@@ -224,10 +224,11 @@ fn parse_fits(buf: &[u8]) -> Result<Header> {
     let mut data_off = end.div_ceil(2880) * 2880;
     let mut tiled = false;
     if keys.get("NAXIS").map(String::as_str) == Some("0") {
-        // empty primary HDU: a tile-compressed image may follow as the first extension
+        // empty primary HDU: the image may follow as the first extension, plain or tile-compressed
         let ext = buf.get(data_off..).filter(|b| !b.is_empty()).ok_or(TRUNCATED)?;
         let (ext_keys, ext_end) = cards(ext)?;
-        if !ext.starts_with(b"XTENSION") || ext_keys.get("ZIMAGE").map(String::as_str) != Some("T") {
+        tiled = ext_keys.get("ZIMAGE").map(String::as_str) == Some("T");
+        if !ext.starts_with(b"XTENSION") || !(tiled || ext_keys.get("XTENSION").map(String::as_str) == Some("IMAGE")) {
             return Err("no image in primary HDU (extension-only FITS)".into());
         }
         data_off += ext_end.div_ceil(2880) * 2880;
@@ -235,7 +236,6 @@ fn parse_fits(buf: &[u8]) -> Result<Header> {
         for (k, v) in std::mem::replace(&mut keys, ext_keys) {
             keys.entry(k).or_insert(v);
         }
-        tiled = true;
     }
     let num = |k: &str| keys.get(k).and_then(|v| v.parse::<f64>().ok());
     // a compressed image describes itself with Z-prefixed copies of the structural keywords
@@ -250,7 +250,12 @@ fn parse_fits(buf: &[u8]) -> Result<Header> {
     };
     let channels = match znum("NAXIS").unwrap_or(0.0) as i64 {
         2 => 1.0,
-        3 => znum("NAXIS3").unwrap_or(0.0),
+        // A cube that is not RGB (for example one plane per detector chip) shows its first plane.
+        // Tile-compressed cubes are refused below: their rows span every plane.
+        3 => match znum("NAXIS3").unwrap_or(0.0) {
+            n if !tiled && n > 1.0 && n != 3.0 => 1.0,
+            n => n,
+        },
         0 => return Err("no image in FITS file".into()),
         n => return Err(format!("unsupported NAXIS {n}")),
     };
@@ -971,6 +976,24 @@ mod tests {
         "BZERO   =                32768",
         "FILTER  = 'B       '           / Active filter name",
     ];
+
+    #[test]
+    fn fits_image_extension() {
+        let mut file = fits(&["SIMPLE  =                    T", "BITPIX  =                    8", "NAXIS   =                    0", "FILTER  = 'B       '"], &[]);
+        let ext = fits(&["XTENSION= 'IMAGE   '", "BITPIX  =                    8", "NAXIS   =                    2", "NAXIS1  =                    2", "NAXIS2  =                    1"], &[1, 2]);
+        file.extend(ext);
+        let (h, img) = decode(&file, 1).unwrap();
+        assert_eq!((h.width, h.height, h.channels, img.data.len()), (2, 1, 1, 2));
+        assert_eq!(h.keys["FILTER"], "B");
+    }
+
+    #[test]
+    fn fits_cube_shows_first_plane() {
+        let cards = ["SIMPLE  =                    T", "BITPIX  =                    8", "NAXIS   =                    3", "NAXIS1  =                    2", "NAXIS2  =                    1", "NAXIS3  =                    4"];
+        let (h, img) = decode(&fits(&cards, &[1, 2, 3, 4, 5, 6, 7, 8]), 1).unwrap();
+        assert_eq!((h.width, h.height, h.channels, img.data.len()), (2, 1, 1, 2));
+        assert!(img.data[0] < img.data[1]);
+    }
 
     #[test]
     fn fits_16bit_bzero() {

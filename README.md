@@ -163,10 +163,10 @@ Opening a second file while a window is open sends it to that window.
 
 ## Supported formats
 
-- FITS: the primary image; 8, 16 and 32-bit integer, 32 and 64-bit float; mono, Bayer or 3-plane RGB.
+- FITS: the primary image, or the first extension when it is an image and the primary HDU is empty; 8, 16 and 32-bit integer, 32 and 64-bit float; mono, Bayer or 3-plane RGB.
 - Tile-compressed FITS (`.fz`, or `.fits` as AstroFiler and astropy write it): the first extension after an empty primary HDU; GZIP_1, GZIP_2 or RICE_1 with one image row per tile; quantized float images with or without subtractive dithering.
 - XISF: monolithic files; UInt8, UInt16, UInt32, Float32, Float64; uncompressed, or zlib, lz4, lz4hc or zstd with optional byte shuffle.
-- Not read: HCOMPRESS and PLIO tile compression, tiles other than single rows, uncompressed FITS extensions, data cubes, distributed XISF.
+- Not read: HCOMPRESS and PLIO tile compression, tiles other than single rows, FITS extensions after the first, table extensions, random groups, tile-compressed data cubes, distributed XISF. An uncompressed FITS data cube that is not RGB shows its first plane only.
 
 ## Speed
 

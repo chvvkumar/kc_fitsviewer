@@ -18,9 +18,12 @@ concurrency:
 jobs:
   build-test:
     name: Build and test
-    # Runner for the Windows build. Keep pull request jobs on GitHub-hosted runners: on a public
-    # repository a self-hosted runner would execute pull request code once a run is approved.
-    runs-on: windows-latest
+    # Pull requests from branches of this repository build on the self-hosted Windows runner, the
+    # same machine and toolchain as release builds. Pull requests from forks build on a
+    # GitHub-hosted runner, so outside code does not run on the self-hosted machine by default.
+    # This is a default, not a barrier: a personal account has no runner groups, so a fork can edit
+    # this file to select the runner. Read the workflow changes before approving a fork run.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted", "Windows", "X64"]') || 'windows-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

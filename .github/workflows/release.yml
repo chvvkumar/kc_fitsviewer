@@ -24,12 +24,10 @@ concurrency:
 jobs:
   build:
     name: Build release
-    # Runner for release builds. Change the label here to move the build to another runner.
-    # Before using a self-hosted runner: this is a public repository on a personal account, which
-    # has no runner groups, so any pull request workflow whose run is approved can select that
-    # runner and execute its code there. Use an ephemeral, isolated runner (one job, then
-    # destroyed) and keep the pull request jobs on GitHub-hosted runners.
-    runs-on: windows-latest
+    # Release builds run on the self-hosted Windows runner (Rust GNU toolchain, MinGW for the icon).
+    # This job only starts on a push to snd, dev or main, and its token is read-only.
+    # Change the labels here to move the build to another runner.
+    runs-on: [self-hosted, Windows, X64]
     outputs:
       release: ${{ steps.decide.outputs.release }}
       version: ${{ steps.version.outputs.version }}

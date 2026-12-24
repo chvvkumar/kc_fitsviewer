@@ -16,7 +16,7 @@ You need Windows 11, 64-bit. Windows 10 is untested.
 The first frame appears stretched, with a status line at the bottom like this:
 
 ```
-IR_ZWO ASI533MC Pro_Askar_140APO_1X_deg_20.00s_100G_70Of_3.10HFR_0003.fits   IR 133/149   [133/149]   bg 3264 ±28 (-19%)   44% fit   scan 119/149
+IR_ZWO ASI533MC Pro_Askar_140APO_1X_deg_20.00s_100G_70Of_3.10HFR_0003.fits   zoom 44%                    scan 119/149   IR 133/149   [133/149]
 ```
 
 After Delete, the frame is in a `rejected` folder beside the others and the next frame is on screen.
@@ -49,10 +49,7 @@ Press 1 to see one image pixel per screen pixel at the cursor. Press K so the zo
 
 ### Find frames hit by cloud or dawn
 
-Each frame gets its own automatic stretch, which hides changes in sky brightness. Two things show them:
-
-- The status line prints the background level and its deviation from the other frames of the same filter, for example `bg 412 ±20 (+38%)`. The figure turns amber beyond 15%.
-- L locks the stretch to the current frame, so brighter and darker frames look brighter and darker.
+Each frame gets its own automatic stretch, which hides changes in sky brightness. L locks the stretch to the current frame, so brighter and darker frames look brighter and darker.
 
 ### Review what you rejected
 
@@ -110,13 +107,11 @@ F1 shows this list in the viewer.
 
 ## Status line
 
-From left to right: file name, filter and position in the filter group, position in the folder, folder position when you opened a folder, background, zoom, then flags.
+At the left: file name, folder position when you opened a folder, zoom, then flags. At the right: scan progress while the scan runs, then filter and position in the filter group, then position in the folder.
 
-- `bg <median> ±<MAD>` is the background median and median absolute deviation in 16-bit counts. Colour frames use the green channel.
-- `loading` or `cannot show: <reason>` takes the place of the background figure when a frame has no image yet or cannot be read.
+- `loading` or `cannot show: <reason>` follows the name when a frame has no image yet or cannot be read.
 - `folder 3/14` and a shortened folder path appear when you opened a folder. A `+` after the count means the walk is still running.
-- The zoom figure is followed by `fit` when the whole image is in view.
-- Flags: `KEEP` (K), `LOCK` (L), `NO STRETCH` (A), `bayer <pattern>` (B), `reading headers`, `scan <done>/<total>`, `time order` (S), and `REJECTED VIEW` at the start of the line.
+- Flags: `KEEP` (K), `LOCK` (L), `NO STRETCH` (A), `bayer <pattern>` (B), `reading headers`, `time order` (S), and `REJECTED VIEW` at the start of the line.
 
 I shows header values for the frame. F3 shows flip and render times and cache sizes.
 
@@ -139,7 +134,7 @@ The viewer keeps its settings in `kcfits.toml` beside `kcfits.exe`, or in `%APPD
 kcfits --register
 ```
 
-This adds "Open in KCFITS Viewer" to the right-click menu of `.fits`, `.fit`, `.fts` and `.xisf` files, of folders, and of the background of an open folder. It also lists the viewer under "Open with" for those four file types, without changing their default program. The entries are per-user keys under `HKEY_CURRENT_USER\Software\Classes`, so you do not need administrator rights. On Windows 11 they appear under "Show more options".
+This adds "Open in KCFITS Viewer" to the right-click menu of `.fits`, `.fit`, `.fts`, `.fz` and `.xisf` files, of folders, and of the background of an open folder. It also lists the viewer under "Open with" for those five file types, without changing their default program. The entries are per-user keys under `HKEY_CURRENT_USER\Software\Classes`, so you do not need administrator rights. On Windows 11 they appear under "Show more options".
 
 ```
 kcfits --unregister
@@ -152,8 +147,9 @@ Opening a second file while a window is open sends it to that window.
 ## Supported formats
 
 - FITS: the primary image; 8, 16 and 32-bit integer, 32 and 64-bit float; mono, Bayer or 3-plane RGB.
+- Tile-compressed FITS (`.fz`, or `.fits` as AstroFiler and astropy write it): the first extension after an empty primary HDU; GZIP_1, GZIP_2 or RICE_1 with one image row per tile; quantized float images with or without subtractive dithering.
 - XISF: monolithic files; UInt8, UInt16, UInt32, Float32, Float64; uncompressed, or zlib, lz4, lz4hc or zstd with optional byte shuffle.
-- Not read: tile-compressed FITS (`.fz`), FITS extensions, data cubes, distributed XISF.
+- Not read: HCOMPRESS and PLIO tile compression, tiles other than single rows, uncompressed FITS extensions, data cubes, distributed XISF.
 
 ## Speed
 

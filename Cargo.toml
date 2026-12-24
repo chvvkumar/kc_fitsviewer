@@ -1,6 +1,6 @@
 [package]
 name = "kcfits"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "KCFITS Viewer: fast FITS/XISF viewer for culling astro subs"
 

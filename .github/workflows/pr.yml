@@ -24,12 +24,16 @@ jobs:
     # This is a default, not a barrier: a personal account has no runner groups, so a fork can edit
     # this file to select the runner. Read the workflow changes before approving a fork run.
     runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted", "Windows", "X64"]') || 'windows-latest' }}
+    # bash for every step: the same shell on both runners, and the self-hosted machine does not
+    # allow PowerShell script files.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Version script self-test (Windows)
-        shell: bash
         run: bash .github/scripts/next-version.sh --self-test
       - name: Test
         run: cargo test --locked

@@ -181,7 +181,7 @@ mod tests {
         let rest: Vec<_> = rx.try_iter().collect();
         assert!(!rest.contains(&Change::Upsert(img.clone())), "{rest:?}");
         drop(watcher);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     #[test]
@@ -204,7 +204,7 @@ mod tests {
         std::thread::sleep(SETTLE + Duration::from_millis(300));
         assert!(rx.try_iter().all(|c| c != Change::Upsert(img.clone())), "second Upsert");
         drop(watcher);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     #[test]

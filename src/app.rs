@@ -2682,7 +2682,7 @@ mod tests {
         assert!(d.join("rejected").join("b.fits").exists() && a.exists());
         assert!(!has(&v, &d.join("b.fits")));
         assert_index(&v);
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// Destructive and mode keys act once per press; repeats are ignored.
@@ -2728,7 +2728,7 @@ mod tests {
         assert!(has(&v, &a), "header results dropped the restored frame");
         assert_eq!(names(&v), ["a.fits", "b.fits", "c.fits"]);
         assert_index(&v);
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// A failed undo is reported and set aside; the next Ctrl+Z restores the older move.
@@ -2747,7 +2747,7 @@ mod tests {
         settle(&mut v, |v| !v.move_running);
         assert!(d.join("1.fits").exists() && has(&v, &d.join("1.fits")));
         assert_eq!(v.current_path(), Some(&d.join("1.fits")));
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// While a move runs, another Delete moves nothing.
@@ -2762,7 +2762,7 @@ mod tests {
         settle(&mut v, |v| !v.move_running);
         assert_eq!(std::fs::read_dir(d.join("rejected")).unwrap().count(), 1);
         assert!(d.join("b.fits").exists());
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// Findings 11 and 12: un-reject mode comes only from V, and opening another folder clears the
@@ -2787,7 +2787,7 @@ mod tests {
         v.open(&d.join("b.fits"));
         settle(&mut v, |v| !v.rejected_mode);
         assert_eq!(v.back_to, None);
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// A VANISHED result for a file that is back on disk keeps it in the list.
@@ -2801,7 +2801,7 @@ mod tests {
         settle(&mut v, |v| v.files.len() == 1);
         assert!(has(&v, &d.join("a.fits")));
         assert!(!v.errors.contains_key(&d.join("a.fits")), "a must load again");
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// A missing path and a file not in the listing both give a notice.
@@ -2816,7 +2816,7 @@ mod tests {
         v.open(&d.join("notes.txt"));
         settle(&mut v, |v| !v.files.is_empty());
         assert!(v.notice.contains("not an image in this folder"), "{}", v.notice);
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     fn tree_of(n: usize) -> Tree {
@@ -2943,7 +2943,7 @@ mod tests {
         assert!(v.found.try_recv().is_err(), "background work started behind the list");
         v.press(vec![Once::Escape]);
         assert!(!v.folder_list.is_open());
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// Image folders `names` (relative to a new root, "" for the root) with two frames each.
@@ -3002,7 +3002,7 @@ mod tests {
         settle(&mut v, |v| v.tree.is_none());
         assert_eq!(v.current_path(), Some(&folders[1].path.join("2.fits")));
         assert_eq!(v.folder_status(), "");
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// Folder moves, landing where the user left a folder, prepared neighbours, counts after a
@@ -3048,7 +3048,7 @@ mod tests {
         assert!(v.notice.contains("undone in folder ."), "{}", v.notice);
         assert!(v.folder_status().starts_with("   folder 1/3"));
         assert_eq!((v.tree.as_ref().unwrap().folders[0].frames, v.tree.as_ref().unwrap().folders[0].rejected), (2, 0));
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// Two image folders (the root and `a`) under a root opened as a tree, header order known.
@@ -3098,7 +3098,7 @@ mod tests {
         assert!(v.folder_status().starts_with("   folder 2/2  a"), "{}", v.folder_status());
         std::thread::sleep(Duration::from_millis(200));
         assert!(x.exists() && !root.join("rejected").exists(), "a frame of the folder being left was moved");
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// An open that fails (here the one an undo starts in another folder) leaves the folder index
@@ -3125,7 +3125,7 @@ mod tests {
         assert_eq!((v.dir.clone(), v.tree.as_ref().unwrap().at), (folders[1].path.clone(), Some(1)));
         assert!(v.pending.is_none() && v.notice == "cannot read the folder");
         assert!(v.folder_status().starts_with("   folder 2/2  a"), "{}", v.folder_status());
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// A reject that completes after the user left the folder is applied to the folder's kept
@@ -3153,7 +3153,7 @@ mod tests {
         let stale = vec![Entry::placeholder(folders[1].path.join("old.fits")); kept + 1];
         v.apply(Found::Prepared(folders[1].path.clone(), stale, None));
         assert_eq!(v.prepared[&folders[1].path].entries.len(), kept);
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// A Bayer override is not carried back into a folder through its kept data.
@@ -3172,7 +3172,7 @@ mod tests {
         v.nav(Nav::Prev);
         assert_eq!((v.dir.clone(), v.bayer), (root.clone(), Bayer::Header));
         assert!(v.frames.values().all(|f| f.bayer == Bayer::Header), "frame built with the old override shown");
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// A pending open of a new root is not cancelled by F5 or by actions inside the old tree:
@@ -3190,8 +3190,8 @@ mod tests {
         settle(&mut v, |v| v.pending.is_none());
         assert!(v.notice.contains("no FITS or XISF files in") && v.notice.contains("rootopen-new"), "{}", v.notice);
         assert_eq!(v.dir, root, "the folder on screen stays");
-        std::fs::remove_dir_all(&root).unwrap();
-        std::fs::remove_dir_all(&other).unwrap();
+        kcfits::remove_test_dir(&root);
+        kcfits::remove_test_dir(&other);
     }
 
     /// Moves started before the walk the counts come from are not counted again; the rejected
@@ -3345,7 +3345,7 @@ mod tests {
         assert!(!v.stretch_on, "off for every frame until toggled");
         v.press(vec![Once::Stretch]);
         assert!(v.stretch_on && !v.status().0.contains("NO STRETCH"));
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// Off, every channel goes through the same straight curve (colour balance kept); on, the

@@ -230,7 +230,7 @@ mod tests {
         s2.save_to(&p).unwrap();
         assert_eq!(load_from(&p), s2);
         assert!(std::fs::read_dir(&d).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
-        std::fs::remove_dir_all(&d).unwrap();
+        crate::remove_test_dir(&d);
     }
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(load_from(&p), Settings::default());
         std::fs::write(&p, "\u{0}\u{1}junk\nkeep_view = maybe\nram_budget_mb = -5\nwindow = [1,2]\nwindow = [a,b,c,d]\nbayer_default = 7\nunknown = 1\n=\n[table]\n").unwrap();
         assert_eq!(load_from(&p), Settings::default());
-        std::fs::remove_dir_all(&d).unwrap();
+        crate::remove_test_dir(&d);
     }
 
     /// The update keys never fail a load. The channel and the found version are kept as text and
@@ -272,7 +272,7 @@ mod tests {
         def.save_to(&p).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().contains("update_found = \"\"\n"));
         assert_eq!(load_from(&p), def);
-        std::fs::remove_dir_all(&d).unwrap();
+        crate::remove_test_dir(&d);
     }
 
     #[test]
@@ -285,7 +285,7 @@ mod tests {
         }
         std::fs::write(&p, "rejected_dir = \"culled\"\n").unwrap();
         assert_eq!(load_from(&p).rejected_dir, "culled");
-        std::fs::remove_dir_all(&d).unwrap();
+        crate::remove_test_dir(&d);
     }
 
     #[test]
@@ -304,6 +304,6 @@ mod tests {
             assert_eq!(load_from(&p).bayer_default, "RGGB", "{bad:?}");
         }
         assert!(valid_dir_name("rejected") && !valid_dir_name("..") && !valid_dir_name("a/b"));
-        std::fs::remove_dir_all(&d).unwrap();
+        crate::remove_test_dir(&d);
     }
 }

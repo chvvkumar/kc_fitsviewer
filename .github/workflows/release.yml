@@ -1,0 +1,142 @@
+# Builds and publishes a release for every push to snd (alpha), dev (pre-release) and main (stable).
+# Both jobs are in one workflow: a tag created with the workflow token does not start other
+# workflows. The build job has a read-only token and runs all repository and dependency code.
+# The publish job holds the write token and runs no code from the repository: it downloads the
+# two built files and creates the tag and the release in one call, as the last action, so a
+# failed run leaves no tag behind.
+#
+# Known limit: a v* tag pushed by hand without a release blocks that version (main refuses an
+# existing tag, and release tags cannot be deleted). Create the release by hand or raise the version.
+name: Release
+
+on:
+  push:
+    branches: [snd, dev, main]
+
+permissions:
+  contents: read
+
+# One run at a time per branch, covering both jobs, so two pushes cannot claim the same number.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build release
+    # Release builds run on the self-hosted Windows runner (Rust GNU toolchain, MinGW for the icon).
+    # This job only starts on a push to snd, dev or main, and its token is read-only.
+    # Change the labels here to move the build to another runner.
+    runs-on: [self-hosted, Windows, X64]
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # No release when this commit already has a release of this branch's channel (a re-run), or
+      # when everything changed since the last release of this channel is documentation. The
+      # comparison is against the last released commit, not the previous push, so a code push
+      # whose run was cancelled or failed is still released by a later documentation push.
+      # No earlier release, an empty diff or any git failure all count as "release".
+      - name: Decide whether to release
+        id: decide
+        run: |
+          git fetch --tags --force --quiet origin
+          release=true
+          tag=$(bash .github/scripts/next-version.sh released "$GITHUB_REF_NAME")
+          if [ -n "$tag" ]; then
+            echo "::notice::This commit is already released as $tag. Nothing to publish."
+            release=false
+          elif last=$(bash .github/scripts/next-version.sh last "$GITHUB_REF_NAME") && [ -n "$last" ] &&
+            files=$(git diff --no-renames --name-only "$last" HEAD --) && [ -n "$files" ] &&
+            ! grep -qvE '^(README\.md|CONTRIBUTING\.md|LICENSE[^/]*|docs/.*)$' <<<"$files"; then
+            echo "::notice::Only documentation changed since $last. No release."
+            release=false
+          fi
+          echo "release=$release" >>"$GITHUB_OUTPUT"
+
+      - name: Compute version
+        id: version
+        if: steps.decide.outputs.release == 'true'
+        run: |
+          version=$(bash .github/scripts/next-version.sh "$GITHUB_REF_NAME")
+          echo "Releasing $version"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "KCFITS_VERSION=$version" >>"$GITHUB_ENV"
+
+      - name: Test
+        if: steps.decide.outputs.release == 'true'
+        run: cargo test --locked
+
+      - name: Build release
+        if: steps.decide.outputs.release == 'true'
+        run: cargo build --release --locked
+
+      - name: Checksum
+        if: steps.decide.outputs.release == 'true'
+        working-directory: target/release
+        run: |
+          hash=$(sha256sum kcfits.exe | cut -c1-64)
+          printf '%s  kcfits.exe\n' "$hash" >kcfits.exe.sha256
+          cat kcfits.exe.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.decide.outputs.release == 'true'
+        with:
+          name: kcfits-release
+          path: |
+            target/release/kcfits.exe
+            target/release/kcfits.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    # Stays on a GitHub-hosted runner. It needs nothing from the repository: no checkout, no cargo.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the tag and the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kcfits-release
+          path: dist
+
+      # gh creates a draft, uploads the files, then publishes; the tag appears on publish.
+      - name: Create tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The version comes from the build job. Check again that it is a version of this
+          # branch's channel before it is used (same grammar as .github/scripts/next-version.sh).
+          n='(0|[1-9][0-9]*)'
+          case "$GITHUB_REF_NAME" in
+            main) re="^$n\.$n\.$n$" ;;
+            dev) re="^$n\.$n\.$n-beta\.$n$" ;;
+            snd) re="^$n\.$n\.$n-beta\.$n\.alpha\.$n$" ;;
+            *) re='^$' ;;
+          esac
+          if [[ ! $VERSION =~ $re ]]; then
+            echo "::error::The version from the build job is not valid for this branch."
+            exit 1
+          fi
+          (cd dist && sha256sum --check --strict kcfits.exe.sha256)
+
+          flags=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "KCFITS Viewer $VERSION" --generate-notes)
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            flags+=(--latest)
+          else
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "v$VERSION" "${flags[@]}" dist/kcfits.exe dist/kcfits.exe.sha256

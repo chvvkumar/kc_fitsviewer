@@ -130,7 +130,7 @@ const SCAN_THREADS: usize = 2;
 pub const PREVIEW_FACTOR: usize = 4;
 pub const PREVIEW_FACTOR_SMALL: usize = 8;
 
-pub const IMAGE_EXTENSIONS: [&str; 4] = ["fits", "fit", "fts", "xisf"];
+pub const IMAGE_EXTENSIONS: [&str; 5] = ["fits", "fit", "fts", "fz", "xisf"];
 
 pub fn is_image(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -831,7 +831,7 @@ mod tests {
             let f = get("rgb.fits", bayer);
             assert_eq!((f.cfa, f.fit.c, f.stats), (None, 3, colour));
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     /// A bottom-up file is flipped, and its CFA follows, for even and odd heights.
@@ -857,7 +857,7 @@ mod tests {
         }
         assert_eq!(flip_cfa([0, 1, 1, 2], 4), [1, 2, 0, 1]);
         assert_eq!(flip_cfa([0, 1, 1, 2], 3), [0, 1, 1, 2]);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     #[test]
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(read_image(&good).unwrap().len(), 2880 + 16);
         assert!(image_len > 2880 + 16);
         assert_eq!(read_image(&dir.join("gone.fits")).err().unwrap(), VANISHED);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     /// A rebuild with a new override reuses the decoded pixels and arrives as a frame.
@@ -908,7 +908,7 @@ mod tests {
         assert_eq!((p, colour.fit.c, colour.bayer), (path, 3, Bayer::Pattern([0, 1, 1, 2])));
         assert!(Arc::ptr_eq(&mono.full, &colour.full));
         drop(loader);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -943,7 +943,7 @@ mod tests {
         assert_eq!((frame.full.w, frame.full.h, frame.fit_factor, frame.stats[0].0), (4, 2, 1, 32768));
         assert!(got[&bad].is_err());
         drop(loader);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     /// Fixed defect: a (1, 1) screen clamps the fit factor, and a failed load does not break the next one.
@@ -968,7 +968,7 @@ mod tests {
             }
         }
         drop(loader);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     #[test]
@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(loader.scan_progress(), (6, 6));
         assert!(loader.results.recv_timeout(Duration::from_millis(100)).is_err());
         drop(loader);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     /// A tier 2 request made during a scan is served before any scan work that had not started
@@ -1065,7 +1065,7 @@ mod tests {
         }
         assert!(loader.results.recv_timeout(Duration::from_millis(100)).is_err());
         drop(loader);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     fn fake(factor: usize, w: usize, h: usize) -> Arc<Preview> {
@@ -1132,7 +1132,7 @@ mod tests {
         assert_eq!((frames, previews), (1, 1));
         assert!(loader.results.recv_timeout(Duration::from_millis(200)).is_err(), "the file was read twice");
         drop(loader);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     /// Tier 2 results carry the folder generation they were requested in.
@@ -1150,7 +1150,7 @@ mod tests {
         let Msg::Frame(g, ..) = recv(&loader) else { panic!("no frame") };
         assert_eq!(g, g1);
         drop(loader);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     /// An idle task starts before scan files, but the scan of the folder on screen still goes on
@@ -1187,7 +1187,7 @@ mod tests {
         loader.set_idle(Vec::new());
         rx.recv_timeout(Duration::from_secs(5)).expect("the dropped task was told to stop");
         drop(loader);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 
     /// The listing takes the file type from the directory entry; folders are skipped.
@@ -1197,6 +1197,6 @@ mod tests {
         std::fs::write(dir.join("a.fits"), b"x").unwrap();
         std::fs::create_dir(dir.join("b.fits")).unwrap();
         assert_eq!(list_images(&dir).unwrap(), vec![dir.join("a.fits")]);
-        std::fs::remove_dir_all(&dir).unwrap();
+        crate::remove_test_dir(&dir);
     }
 }

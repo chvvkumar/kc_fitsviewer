@@ -2248,7 +2248,7 @@ impl Viewer {
                 s += &format!("no frames{}   ", self.folder_status());
             }
             let flag = self.update_flag(&mut s, "", "   ");
-            return (s + &self.notice, flag, "F1 keys".into());
+            return (s + &self.notice, flag, "F1 - Help".into());
         };
         s += &entry.path.file_name().unwrap_or_default().to_string_lossy();
         s += &self.folder_status();
@@ -2284,7 +2284,7 @@ impl Viewer {
         let (done, total) = self.loader.scan_progress();
         let scan = if done < total { format!("scan {done}/{total}   ") } else { String::new() };
         let group = if entry.filter.is_empty() { String::new() } else { format!("{} ", entry.filter) };
-        (s, flag, format!("F1 keys   {scan}{group}{}/{}   [{}/{}]", self.current - start + 1, end - start, self.current + 1, self.files.len()))
+        (s, flag, format!("F1 - Help   {scan}{group}{}/{}   [{}/{}]", self.current - start + 1, end - start, self.current + 1, self.files.len()))
     }
 
     /// `   folder 3/14+  rel\path` after a folder open (`+` while the walk runs; `-` for a folder

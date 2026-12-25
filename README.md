@@ -16,7 +16,7 @@ You need Windows 11, 64-bit. Windows 10 is untested.
 The first frame appears stretched, with a status line at the bottom like this:
 
 ```
-IR_ZWO ASI533MC Pro_Askar_140APO_1X_deg_20.00s_100G_70Of_3.10HFR_0003.fits   zoom 44%            F1 keys   scan 119/149   IR 133/149   [133/149]
+IR_ZWO ASI533MC Pro_Askar_140APO_1X_deg_20.00s_100G_70Of_3.10HFR_0003.fits   zoom 44%            F1 - Help   scan 119/149   IR 133/149   [133/149]
 ```
 
 After Delete, the frame is in a `rejected` folder beside the others and the next frame is on screen.

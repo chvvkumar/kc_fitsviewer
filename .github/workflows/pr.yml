@@ -1,0 +1,98 @@
+# Checks for pull requests into snd, dev and main.
+# The job names are listed as required status checks in the branch rulesets: do not rename them
+# without updating the rulesets. There are no path filters on purpose: a required check that is
+# skipped by a filter never reports and blocks the merge.
+name: Pull request checks
+
+on:
+  pull_request:
+    branches: [snd, dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Build and test
+    # Pull requests from branches of this repository build on the self-hosted Windows runner, the
+    # same machine and toolchain as release builds. Pull requests from forks build on a
+    # GitHub-hosted runner, so outside code does not run on the self-hosted machine by default.
+    # This is a default, not a barrier: a personal account has no runner groups, so a fork can edit
+    # this file to select the runner. Read the workflow changes before approving a fork run.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted", "Windows", "X64"]') || 'windows-latest' }}
+    # bash for every step: the same shell on both runners, and the self-hosted machine does not
+    # allow PowerShell script files.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version script self-test (Windows)
+        run: bash .github/scripts/next-version.sh --self-test
+      - name: Test
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+
+  audit:
+    name: Cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Exact version on purpose. Dependabot does not update this line: raise it by hand.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit Cargo.lock
+        run: cargo audit
+
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+
+  version-script:
+    name: Version script self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/next-version.sh --self-test
+
+  version-check:
+    name: Version check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Computes, without publishing anything, the version a merge would release on the target
+      # branch. It fails when the release run on that branch would refuse the Cargo.toml version.
+      - name: Cargo version is releasable on the target branch
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          case "$BASE" in
+            main) mode=check-main ;;
+            dev | snd) mode=$BASE ;;
+            *)
+              echo "::error::Unexpected base branch."
+              exit 1
+              ;;
+          esac
+          git fetch --tags --force --quiet origin
+          version=$(bash .github/scripts/next-version.sh "$mode")
+          echo "A release from $BASE would now be $version."

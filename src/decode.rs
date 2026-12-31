@@ -51,6 +51,34 @@ pub struct Compression {
     pub raw_len: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TileCodec {
+    Gzip1,
+    /// Gzip over byte-shuffled samples.
+    Gzip2,
+    Rice { block: usize, bytepix: usize },
+}
+
+/// FITS tile-compressed image (`ZIMAGE`): a binary table holding one compressed image row per table row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tiles {
+    pub codec: TileCodec,
+    /// Bytes per table row.
+    row_len: usize,
+    /// Heap offset from the start of the table.
+    heap: usize,
+    /// `COMPRESSED_DATA` descriptor: offset in the row, and whether it is 64-bit (`Q`).
+    data: (usize, bool),
+    /// `GZIP_COMPRESSED_DATA` descriptor, for float rows stored unquantized.
+    gzip: Option<(usize, bool)>,
+    /// Offsets of the per-row `ZSCALE` and `ZZERO` doubles: floats stored as scaled 32-bit integers.
+    quant: Option<(usize, usize)>,
+    /// Subtractive dither: `ZDITHER0`, and whether method 2 (exact zeros) is in use.
+    dither: Option<(usize, bool)>,
+    /// Quantized value that stands for an undefined pixel.
+    blank: Option<i32>,
+}
+
 /// Most samples one decoded image may hold: 512 Mi 16-bit samples, 1 GiB of output.
 /// Also bounds the inflate buffer, since the compressed block's size equals the geometry size.
 const MAX_SAMPLES: usize = 512 << 20;
@@ -74,6 +102,7 @@ pub struct Header {
     /// Bytes the pixel block occupies in the file (compressed size when `compression` is set).
     pub stored_len: usize,
     pub compression: Option<Compression>,
+    pub tiles: Option<Tiles>,
     /// Colour index (0 R, 1 G, 2 B) of the 2x2 mosaic cell in file order
     /// `[(x0,y0), (x1,y0), (x0,y1), (x1,y1)]`. 1-channel images only.
     pub cfa: Option<[u8; 4]>,
@@ -148,7 +177,8 @@ pub fn parse_header(buf: &[u8]) -> Result<Header> {
     }
 }
 
-fn parse_fits(buf: &[u8]) -> Result<Header> {
+/// Parses one header unit. Returns its keywords and the offset just past the END card.
+fn cards(buf: &[u8]) -> Result<(HashMap<String, String>, usize)> {
     let mut keys = HashMap::new();
     let mut end = None;
     for (i, card) in buf[..buf.len().min(MAX_HEADER)].chunks_exact(80).enumerate() {
@@ -182,13 +212,35 @@ fn parse_fits(buf: &[u8]) -> Result<Header> {
         };
         keys.entry(key.to_string()).or_insert(value);
     }
-    let end = match end {
-        Some(e) => e,
-        None if buf.len() > MAX_HEADER => return Err("header too large".into()),
-        None => return Err(TRUNCATED.into()),
-    };
+    match end {
+        Some(e) => Ok((keys, e)),
+        None if buf.len() > MAX_HEADER => Err("header too large".into()),
+        None => Err(TRUNCATED.into()),
+    }
+}
+
+fn parse_fits(buf: &[u8]) -> Result<Header> {
+    let (mut keys, end) = cards(buf)?;
+    let mut data_off = end.div_ceil(2880) * 2880;
+    let mut tiled = false;
+    if keys.get("NAXIS").map(String::as_str) == Some("0") {
+        // empty primary HDU: the image may follow as the first extension, plain or tile-compressed
+        let ext = buf.get(data_off..).filter(|b| !b.is_empty()).ok_or(TRUNCATED)?;
+        let (ext_keys, ext_end) = cards(ext)?;
+        tiled = ext_keys.get("ZIMAGE").map(String::as_str) == Some("T");
+        if !ext.starts_with(b"XTENSION") || !(tiled || ext_keys.get("XTENSION").map(String::as_str) == Some("IMAGE")) {
+            return Err("no image in primary HDU (extension-only FITS)".into());
+        }
+        data_off += ext_end.div_ceil(2880) * 2880;
+        // the extension's keywords win; the primary header fills in the rest
+        for (k, v) in std::mem::replace(&mut keys, ext_keys) {
+            keys.entry(k).or_insert(v);
+        }
+    }
     let num = |k: &str| keys.get(k).and_then(|v| v.parse::<f64>().ok());
-    let fmt = match num("BITPIX").ok_or("missing BITPIX")? as i64 {
+    // a compressed image describes itself with Z-prefixed copies of the structural keywords
+    let znum = |k: &str| num(&format!("{}{k}", if tiled { "Z" } else { "" }));
+    let fmt = match znum("BITPIX").ok_or("missing BITPIX")? as i64 {
         8 => Fmt::U8,
         16 => Fmt::I16,
         32 => Fmt::I32,
@@ -196,32 +248,311 @@ fn parse_fits(buf: &[u8]) -> Result<Header> {
         -64 => Fmt::F64,
         b => return Err(format!("unsupported BITPIX {b}")),
     };
-    let channels = match num("NAXIS").unwrap_or(0.0) as i64 {
+    let channels = match znum("NAXIS").unwrap_or(0.0) as i64 {
         2 => 1.0,
-        3 => num("NAXIS3").unwrap_or(0.0),
-        0 => return Err("no image in primary HDU (compressed or extension-only FITS)".into()),
+        // A cube that is not RGB (for example one plane per detector chip) shows its first plane.
+        // Tile-compressed cubes are refused below: their rows span every plane.
+        3 => match znum("NAXIS3").unwrap_or(0.0) {
+            n if !tiled && n > 1.0 && n != 3.0 => 1.0,
+            n => n,
+        },
+        0 => return Err("no image in FITS file".into()),
         n => return Err(format!("unsupported NAXIS {n}")),
     };
-    let (width, height, channels) = geometry(num("NAXIS1").unwrap_or(0.0), num("NAXIS2").unwrap_or(0.0), channels)?;
+    let (width, height, channels) = geometry(znum("NAXIS1").unwrap_or(0.0), znum("NAXIS2").unwrap_or(0.0), channels)?;
     let cfa = Some(&keys).filter(|_| channels == 1).and_then(bayerpat_cfa);
     let bottom_up = keys.get("ROWORDER").is_some_and(|v| v.trim().eq_ignore_ascii_case("BOTTOM-UP"));
-    let stored_len = width * height * channels * fmt.bytes();
+    let (tiles, stored_len) = if tiled {
+        let (t, len) = parse_tiles(&keys, width, height * channels, fmt)?;
+        (Some(t), len)
+    } else {
+        (None, width * height * channels * fmt.bytes())
+    };
     Ok(Header {
         width,
         height,
         channels,
         fmt,
         big_endian: true,
-        data_off: end.div_ceil(2880) * 2880,
+        data_off,
         bzero: num("BZERO").unwrap_or(0.0),
         bscale: num("BSCALE").unwrap_or(1.0),
         bounds: None,
         keys,
         stored_len,
         compression: None,
+        tiles,
         cfa,
         bottom_up,
     })
+}
+
+/// Reads the binary-table layout of a tile-compressed image with `rows` image rows.
+/// Returns it with the byte length of the table plus its heap.
+fn parse_tiles(keys: &HashMap<String, String>, width: usize, rows: usize, fmt: Fmt) -> Result<(Tiles, usize)> {
+    const BAD: &str = "bad compressed FITS table";
+    let int = |k: &str| {
+        let v = keys.get(k)?.parse::<f64>().ok()?;
+        (v.fract() == 0.0 && (0.0..=MAX_DATA_BYTES as f64).contains(&v)).then_some(v as usize)
+    };
+    // Limitation: one image row per tile, the default of cfitsio, fpack and astropy; other tile shapes need a scatter step.
+    if int("ZTILE1").unwrap_or(width) != width || (2..=3).any(|n| int(&format!("ZTILE{n}")).unwrap_or(1) != 1) {
+        return Err("unsupported FITS tile shape".into());
+    }
+    let param = |name: &str| (1..=9).find(|i| keys.get(&format!("ZNAME{i}")).is_some_and(|v| v == name)).and_then(|i| int(&format!("ZVAL{i}")));
+    let float = matches!(fmt, Fmt::F32 | Fmt::F64);
+    let codec = match keys.get("ZCMPTYPE").map(String::as_str) {
+        Some("GZIP_1") => TileCodec::Gzip1,
+        Some("GZIP_2") => TileCodec::Gzip2,
+        Some("RICE_1" | "RICE_ONE") => {
+            let (block, bytepix) = (param("BLOCKSIZE").unwrap_or(32), param("BYTEPIX").unwrap_or(4));
+            // quantized floats are 32-bit integers; integer images must be stored at their own width
+            if block == 0 || bytepix != if float { 4 } else { fmt.bytes() } {
+                return Err("unsupported Rice parameters".into());
+            }
+            TileCodec::Rice { block, bytepix }
+        }
+        Some(c) => return Err(format!("unsupported FITS compression {c}")),
+        None => return Err("missing ZCMPTYPE".into()),
+    };
+    let (mut off, mut data, mut gzip, mut scale, mut zero) = (0usize, None, None, None, None);
+    for i in 1..=int("TFIELDS").unwrap_or(0).min(999) {
+        let form = keys.get(&format!("TFORM{i}")).ok_or(BAD)?;
+        let digits = form.bytes().take_while(u8::is_ascii_digit).count();
+        let repeat = if digits == 0 { 1 } else { form[..digits].parse::<usize>().map_err(|_| BAD)? };
+        let kind = form.as_bytes().get(digits).copied().unwrap_or(0);
+        let size = match kind {
+            b'L' | b'B' | b'A' => 1,
+            b'I' => 2,
+            b'J' | b'E' => 4,
+            b'K' | b'D' | b'C' | b'P' => 8,
+            b'M' | b'Q' => 16,
+            _ => return Err(BAD.into()),
+        };
+        let descriptor = matches!(kind, b'P' | b'Q').then_some((off, kind == b'Q'));
+        match keys.get(&format!("TTYPE{i}")).map(String::as_str) {
+            Some("COMPRESSED_DATA") => data = descriptor,
+            Some("GZIP_COMPRESSED_DATA") => gzip = descriptor,
+            Some("ZSCALE") if kind == b'D' => scale = Some(off),
+            Some("ZZERO") if kind == b'D' => zero = Some(off),
+            _ => {}
+        }
+        off = off.saturating_add(repeat.saturating_mul(size));
+    }
+    let row_len = int("NAXIS1").ok_or(BAD)?;
+    let table = row_len.checked_mul(rows).ok_or(BAD)?;
+    let heap = int("THEAP").unwrap_or(table);
+    let len = table.checked_add(int("PCOUNT").ok_or(BAD)?).ok_or(BAD)?;
+    if off != row_len || int("NAXIS2") != Some(rows) || heap < table || heap > len {
+        return Err(BAD.into());
+    }
+    let quant = scale.zip(zero).filter(|_| float);
+    let dither = match keys.get("ZQUANTIZ").map(String::as_str) {
+        Some("SUBTRACTIVE_DITHER_1") => Some(false),
+        Some("SUBTRACTIVE_DITHER_2") => Some(true),
+        _ => None,
+    };
+    let tiles = Tiles {
+        codec,
+        row_len,
+        heap,
+        data: data.ok_or(BAD)?,
+        gzip,
+        quant,
+        dither: dither.filter(|_| quant.is_some()).map(|two| (int("ZDITHER0").unwrap_or(1), two)),
+        blank: keys.get("ZBLANK").and_then(|v| v.parse().ok()),
+    };
+    Ok((tiles, len))
+}
+
+fn gunzip(src: &[u8], dst: &mut [u8]) -> Result<()> {
+    flate2::read::GzDecoder::new(src).read_exact(dst).map_err(|e| format!("gzip tile: {e}"))
+}
+
+/// Rice decoder (FITS `RICE_1`): fills `dst` with big-endian integers of `bytepix` bytes.
+fn rice(src: &[u8], block: usize, bytepix: usize, dst: &mut [u8]) -> Result<()> {
+    let (fsbits, fsmax, bbits) = match bytepix {
+        1 => (3, 6, 8),
+        2 => (4, 14, 16),
+        _ => (5, 25, 32),
+    };
+    let mask = u32::MAX >> (32 - bbits);
+    let mut bytes = src.iter();
+    let mut next = || bytes.next().map(|&b| b as u32).ok_or("corrupt Rice tile");
+    // the first pixel is stored verbatim; every other one as a difference from its predecessor
+    let mut last = 0u32;
+    for _ in 0..bytepix {
+        last = last << 8 | next()?;
+    }
+    // `b` holds the `nbits` low bits not consumed yet
+    let mut b = next()?;
+    let mut nbits = 8i32;
+    for blk in dst.chunks_mut(block * bytepix) {
+        // each block starts with the number of low bits (fs) its differences are split at
+        nbits -= fsbits;
+        while nbits < 0 {
+            b = b << 8 | next()?;
+            nbits += 8;
+        }
+        let fs = (b >> nbits) as i32 - 1;
+        b &= (1 << nbits) - 1;
+        if fs > fsmax {
+            return Err("corrupt Rice tile".into());
+        }
+        for d in blk.chunks_exact_mut(bytepix) {
+            let diff = if fs < 0 {
+                0 // constant block
+            } else if fs == fsmax {
+                // incompressible block: differences stored as plain `bbits`-bit values
+                let mut k = bbits - nbits;
+                let mut diff = b.checked_shl(k as u32).unwrap_or(0);
+                k -= 8;
+                while k >= 0 {
+                    b = next()?;
+                    diff |= b << k;
+                    k -= 8;
+                }
+                if nbits > 0 {
+                    b = next()?;
+                    diff |= b >> -k;
+                    b &= (1 << nbits) - 1;
+                } else {
+                    b = 0;
+                }
+                diff
+            } else {
+                // unary-coded high part, then `fs` low bits
+                while b == 0 {
+                    nbits += 8;
+                    b = next()?;
+                }
+                let nzero = nbits - (32 - b.leading_zeros() as i32);
+                nbits -= nzero + 1;
+                b ^= 1 << nbits;
+                nbits -= fs;
+                while nbits < 0 {
+                    b = b << 8 | next()?;
+                    nbits += 8;
+                }
+                let diff = (nzero as u32) << fs | b >> nbits;
+                b &= (1 << nbits) - 1;
+                diff
+            };
+            // differences are folded so small magnitudes of either sign are small codes
+            let diff = if diff & 1 == 0 { diff >> 1 } else { !(diff >> 1) };
+            last = last.wrapping_add(diff) & mask;
+            d.copy_from_slice(&last.to_be_bytes()[4 - bytepix..]);
+        }
+    }
+    Ok(())
+}
+
+const DITHER_LEN: usize = 10000;
+
+/// The pseudo-random sequence FITS subtractive dithering is defined with (Park-Miller, seed 1).
+fn dither_table() -> Vec<f32> {
+    let (a, m) = (16807.0f64, 2147483647.0f64);
+    let mut seed = 1.0f64;
+    (0..DITHER_LEN)
+        .map(|_| {
+            let t = a * seed;
+            seed = t - m * (t / m).floor();
+            (seed / m) as f32
+        })
+        .collect()
+}
+
+impl Tiles {
+    /// Decompresses `src` to `dst.len() / item` big-endian samples of `item` bytes.
+    fn unpack(&self, src: &[u8], item: usize, dst: &mut [u8]) -> Result<()> {
+        match self.codec {
+            TileCodec::Gzip1 => gunzip(src, dst),
+            TileCodec::Gzip2 => {
+                let mut planes = vec![0; dst.len()];
+                gunzip(src, &mut planes)?;
+                dst.copy_from_slice(&unshuffle(&planes, item));
+                Ok(())
+            }
+            TileCodec::Rice { block, bytepix } if bytepix == item => rice(src, block, bytepix, dst),
+            TileCodec::Rice { .. } => Err("unsupported Rice parameters".into()),
+        }
+    }
+
+    /// Decodes image row `row` into `dst` as big-endian samples of the header's format.
+    fn row(&self, h: &Header, table: &[u8], row: usize, dst: &mut [u8], rand: &[f32]) -> Result<()> {
+        let rec = &table[row * self.row_len..][..self.row_len];
+        let heap = &table[self.heap..];
+        let blob = |(off, wide): (usize, bool)| {
+            let be = |o: usize, n: usize| rec[o..o + n].iter().fold(0u64, |v, &b| v << 8 | b as u64) as usize;
+            let (len, at) = if wide { (be(off, 8), be(off + 8, 8)) } else { (be(off, 4), be(off + 4, 4)) };
+            heap.get(at..).and_then(|b| b.get(..len)).ok_or("corrupt compressed tile")
+        };
+        let src = blob(self.data)?;
+        let item = h.fmt.bytes();
+        let Some((scale, zero)) = self.quant else {
+            return self.unpack(src, item, dst);
+        };
+        if src.is_empty() {
+            // a row the writer could not quantize: gzipped big-endian floats
+            return gunzip(blob(self.gzip.ok_or("corrupt compressed tile")?)?, dst);
+        }
+        let mut ints = vec![0; h.width * 4];
+        self.unpack(src, 4, &mut ints)?;
+        let double = |o: usize| f64::from_be_bytes(rec[o..o + 8].try_into().unwrap());
+        let (scale, zero) = (double(scale), double(zero));
+        let (seed0, exact_zero) = self.dither.unwrap_or((1, false));
+        let mut seed = (row + seed0 + DITHER_LEN - 1) % DITHER_LEN;
+        let start = |seed: usize| (rand[seed] * 500.0) as usize;
+        let mut at = if self.dither.is_some() { start(seed) } else { 0 };
+        for (q, d) in ints.chunks_exact(4).zip(dst.chunks_exact_mut(item)) {
+            let q = i32::from_be_bytes(q.try_into().unwrap());
+            let v = if Some(q) == self.blank {
+                f64::NAN
+            } else if exact_zero && q == -2147483646 {
+                0.0
+            } else if self.dither.is_some() {
+                (q as f64 - rand[at] as f64 + 0.5) * scale + zero
+            } else {
+                q as f64 * scale + zero
+            };
+            if self.dither.is_some() {
+                at += 1;
+                if at == DITHER_LEN {
+                    seed = (seed + 1) % DITHER_LEN;
+                    at = start(seed);
+                }
+            }
+            if item == 4 {
+                d.copy_from_slice(&(v as f32).to_be_bytes());
+            } else {
+                d.copy_from_slice(&v.to_be_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decompresses a tile-compressed image to big-endian samples of the header's format, rows spread over `threads`.
+fn untile(t: &Tiles, h: &Header, table: &[u8], threads: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(h.data_len()).map_err(|_| "out of memory for decompression")?;
+    out.resize(h.data_len(), 0);
+    let row_bytes = h.width * h.fmt.bytes();
+    let rand = if t.dither.is_some() { dither_table() } else { Vec::new() };
+    let failed = std::sync::Mutex::new(None);
+    let per = (h.height * h.channels).div_ceil(threads.max(1)) * row_bytes;
+    par_chunks(&mut out, per, threads, |start, chunk| {
+        for (i, dst) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            if let Err(e) = t.row(h, table, start / row_bytes + i, dst, &rand) {
+                *failed.lock().unwrap() = Some(e);
+                return;
+            }
+        }
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 /// Attributes of every `<name ...>` element in `xml`.
@@ -310,6 +641,7 @@ fn parse_xisf(buf: &[u8]) -> Result<Header> {
         keys: HashMap::new(),
         stored_len: loc[1] as usize,
         compression: None,
+        tiles: None,
         cfa: None,
         bottom_up: false,
     };
@@ -535,12 +867,17 @@ pub fn decode(bytes: &[u8], threads: usize) -> Result<(Header, Image)> {
         return Err("image too large".into());
     }
     let owned;
-    let data = match &h.compression {
-        None => &bytes[h.data_off..h.data_off + h.data_len()],
-        Some(c) => {
-            owned = inflate(c, &bytes[h.data_off..h.data_off + h.stored_len])?;
+    let stored = &bytes[h.data_off..h.data_off + h.stored_len];
+    let data = match (&h.compression, &h.tiles) {
+        (Some(c), _) => {
+            owned = inflate(c, stored)?;
             &owned[..]
         }
+        (_, Some(t)) => {
+            owned = untile(t, &h, stored, threads)?;
+            &owned[..]
+        }
+        _ => stored,
     };
     let mut out = zeroed_u16(h.samples())?;
     let (lo, hi) = range(&h, data);
@@ -639,6 +976,24 @@ mod tests {
         "BZERO   =                32768",
         "FILTER  = 'B       '           / Active filter name",
     ];
+
+    #[test]
+    fn fits_image_extension() {
+        let mut file = fits(&["SIMPLE  =                    T", "BITPIX  =                    8", "NAXIS   =                    0", "FILTER  = 'B       '"], &[]);
+        let ext = fits(&["XTENSION= 'IMAGE   '", "BITPIX  =                    8", "NAXIS   =                    2", "NAXIS1  =                    2", "NAXIS2  =                    1"], &[1, 2]);
+        file.extend(ext);
+        let (h, img) = decode(&file, 1).unwrap();
+        assert_eq!((h.width, h.height, h.channels, img.data.len()), (2, 1, 1, 2));
+        assert_eq!(h.keys["FILTER"], "B");
+    }
+
+    #[test]
+    fn fits_cube_shows_first_plane() {
+        let cards = ["SIMPLE  =                    T", "BITPIX  =                    8", "NAXIS   =                    3", "NAXIS1  =                    2", "NAXIS2  =                    1", "NAXIS3  =                    4"];
+        let (h, img) = decode(&fits(&cards, &[1, 2, 3, 4, 5, 6, 7, 8]), 1).unwrap();
+        assert_eq!((h.width, h.height, h.channels, img.data.len()), (2, 1, 1, 2));
+        assert!(img.data[0] < img.data[1]);
+    }
 
     #[test]
     fn fits_16bit_bzero() {
@@ -917,6 +1272,164 @@ mod tests {
             let data: Vec<u8> = vals.iter().flat_map(|v| if order == "big" { v.to_be_bytes() } else { v.to_le_bytes() }).collect();
             let f = xisf(&format!("geometry=\"2:2:1\" sampleFormat=\"UInt16\" bounds=\"0:1000\" byteOrder=\"{order}\""), &data);
             assert_eq!(decode(&f, 1).unwrap().1.data, vals.to_vec(), "{order}");
+        }
+    }
+
+    // Tile-compressed fixtures below were written by astropy 7.2 (CompImageHDU); only the cards the reader needs are kept.
+    const TILE_RICE: (&[&str], &str) = (
+        &[
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    8",
+            "NAXIS2  =                    2",
+            "PCOUNT  =                  273",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    1",
+            "ZIMAGE  =                    T",
+            "ZTENSION= 'IMAGE   '",
+            "ZBITPIX =                   16",
+            "ZNAXIS  =                    2",
+            "ZNAXIS1 =                   96",
+            "ZNAXIS2 =                    2",
+            "ZPCOUNT =                    0",
+            "ZGCOUNT =                    1",
+            "ZTILE1  =                   96",
+            "ZTILE2  =                    1",
+            "ZCMPTYPE= 'RICE_1  '",
+            "ZNAME1  = 'BLOCKSIZE'",
+            "ZVAL1   =                   32",
+            "ZNAME2  = 'BYTEPIX '",
+            "ZVAL2   =                    2",
+            "BZERO   =                32768",
+            "BSCALE  =                    1",
+            "TTYPE1  = 'COMPRESSED_DATA'",
+            "TFORM1  = '1PB(149)'",
+        ],
+        "0000007c00000000000000950000007c8bc4580ce29312a2a6e8a63d946e6a82f672a61dbc92a913d241c000000000a1020408102040810204081020408102040810204081020408102040f8e9bfefa1252a83a00ee177a5898d8d0b539201e269e34f70f23b584517b59768ab14d81754527adae5374088fd9d58998fbe36572bae7b45fdf4a793dbf535709742f000053583dc04a7a5fe0e7b372b9e36698fcd58a8fda7407ae5427ae75464d828ab25975517cb5830f2434f8269d201db53ad8cf5897177900eda8391251fef9b000000001a720040080100200400801002004008010020040080100200400801002004008010020040080100200400800e0000000004f9f076e28d460c8bd9e35b8be21e9914a54d8f4e1ecad0f8c4871fd0",
+    );
+    const TILE_GZIP2: (&[&str], &str) = (
+        &[
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    8",
+            "NAXIS2  =                    2",
+            "PCOUNT  =                  265",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    1",
+            "ZIMAGE  =                    T",
+            "ZTENSION= 'IMAGE   '",
+            "ZBITPIX =                   16",
+            "ZNAXIS  =                    2",
+            "ZNAXIS1 =                   96",
+            "ZNAXIS2 =                    2",
+            "ZPCOUNT =                    0",
+            "ZGCOUNT =                    1",
+            "ZTILE1  =                   96",
+            "ZTILE2  =                    1",
+            "ZCMPTYPE= 'GZIP_2  '",
+            "BZERO   =                32768",
+            "BSCALE  =                    1",
+            "TTYPE1  = 'COMPRESSED_DATA'",
+            "TFORM1  = '1PB(133)'",
+        ],
+        "000000850000000000000084000000851f8b080015632d6b02ffebeec60f2610009e272eaaa919c59d2a68985c597866f185ee144dd17d3f36b8fe6c3f68c27affc0f423cb57af5d7de4d8eea5cb376eddb37dddaafd0797aed8b6f9f88e2d5bf7ed5e75f0d0a9490480cbc157ec75d6edef831237982c4a5996c8e1bee4ece2e5bbbe961f51fccd7dee9d1300c5c55077c00000001f8b080015632d6b02ff9b7ee03eabc9c1f69fae1b7eec13d54ce9beb0f84c61e5e486825371466a6a174f784e2000ba0900a777e7b87f2b1e29ffba6bf9e2b34bdc391297a52c32d99018f4beddba8efdd541974904c0a9430757eddeb775cb8ee39bb7ad587a70ffaa75dbf76cddb87ce9ee634756af5dbdfc080069395e65c0000000",
+    );
+    const TILE_FLOAT: (&[&str], &str) = (
+        &[
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                   32",
+            "NAXIS2  =                    2",
+            "PCOUNT  =                  121",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    4",
+            "ZIMAGE  =                    T",
+            "ZTENSION= 'IMAGE   '",
+            "ZBITPIX =                  -32",
+            "ZNAXIS  =                    2",
+            "ZNAXIS1 =                   16",
+            "ZNAXIS2 =                    2",
+            "ZPCOUNT =                    0",
+            "ZGCOUNT =                    1",
+            "ZTILE1  =                   16",
+            "ZTILE2  =                    1",
+            "ZCMPTYPE= 'GZIP_1  '",
+            "ZNAME1  = 'NOISEBIT'",
+            "ZVAL1   =                 16.0",
+            "ZQUANTIZ= 'SUBTRACTIVE_DITHER_1'",
+            "ZDITHER0=                   42",
+            "TTYPE1  = 'COMPRESSED_DATA'",
+            "TFORM1  = '1PB(63) '",
+            "TTYPE2  = 'GZIP_COMPRESSED_DATA'",
+            "TFORM2  = '1PB(0)  '",
+            "TTYPE3  = 'ZSCALE  '",
+            "TFORM3  = '1D      '",
+            "TTYPE4  = 'ZZERO   '",
+            "TFORM4  = '1D      '",
+        ],
+        "0000003f0000000000000000000000003f644c1fdaf7b8333fd6fe3c160c9eaa0000003a0000003f00000000000000003f689cf932ab5d113fd8094b5b7b58e31f8b080015632d6b02ff63606030666060f006625720b60662b7ff4000a47d81581588c581d80e88dd81d800889581d81288cd8138140032be29db400000001f8b080015632d6b02ff63606030656060d001621b20560362292036066213285f168875192000a4d61088f980581ba41600e7d7378540000000",
+    );
+    const TILE_U16: &str = "0bc40ba70bab0bad0bab0bc40bc60bbb0ba50ba70bb10bb50bbc0bb70bae0baa0bbf0bc10ba50ba80bb60bb30bc70bb80bb40bb50bbe0bbb0baa0bc10bc20bca10921092109210921092109210921092109210921092109210921092109210921092109210921092109210921092109210921092109210921092109210921092c94448c151eaa607a67eb23bde874aeff052006113b0f934f1a24c6423a650610b08e447a9a495cd3ea378a730bac5f5797707c44121b4fb850b5fce40ee1742174240ee5fce850bb4fb412107c47977c5f530ba78a73ea395cda9a4e4470b08506123a64c64f1a2f93413b00061f0524aefde87b23ba67ea60751ea48c1c944109210921092109210921092109210921092109210921092109210921092109210921092109210921092109210921092109210921092109210921092109210920bca0bc20bc10baa0bbb0bbe0bb50bb40bb80bc70bb30bb60ba80ba50bc10bbf0baa0bae0bb70bbc0bb50bb10ba70ba50bbb0bc60bc40bab0bad0bab0ba70bc4";
+    const TILE_F32: &str = "3ef853943f0b6f713f079f953f013b993f08aabf3eb7049e3f0cfd4f3ee6cd963ed4edbe3f03397f3f0916b63ef52fa03ee4aee33f0007b13efe240c3f11bb823f0948ac3f02297a3f0e2f593efaacff3ee7a4e23f078d4f3f07c7b23efb22e83eec5f683f029bb83ec05bc83f08aaba3f0633a63ed6594f3f010f5c3ee7f798";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn tiled((cards, table): (&[&str], &str)) -> Vec<u8> {
+        let mut f = fits(&["SIMPLE  =                    T", "BITPIX  =                    8", "NAXIS   =                    0", "FILTER  = 'Ha      '"], &[]);
+        f.extend(fits(cards, &unhex(table)));
+        f
+    }
+
+    #[test]
+    fn fits_tile_compressed_integers() {
+        let want: Vec<u16> = unhex(TILE_U16).chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+        for fixture in [TILE_RICE, TILE_GZIP2] {
+            let file = tiled(fixture);
+            for threads in [1, 2] {
+                let (h, img) = decode(&file, threads).unwrap();
+                assert_eq!((h.width, h.height, h.channels, h.fmt), (96, 2, 1, Fmt::I16));
+                assert_eq!(h.keys["FILTER"], "Ha", "primary keywords are kept");
+                assert_eq!(img.data, want);
+            }
+            // the header alone is enough to know how much of the file to read
+            let h = parse_header(&file[..2880 * 2]).unwrap();
+            assert_eq!(h.data_off + h.stored_len, file.len());
+            assert_eq!(parse_header(&file[..2880]).err().unwrap(), TRUNCATED);
+        }
+    }
+
+    #[test]
+    fn fits_tile_compressed_dithered_float() {
+        let plain = fits(&["SIMPLE  =                    T", "BITPIX  =                  -32", "NAXIS   =                    2", "NAXIS1  =                   16", "NAXIS2  =                    2"], &unhex(TILE_F32));
+        assert_eq!(decode(&tiled(TILE_FLOAT), 1).unwrap().1.data, decode(&plain, 1).unwrap().1.data);
+    }
+
+    #[test]
+    fn fits_tile_compressed_corrupt_is_err() {
+        let good = tiled(TILE_RICE);
+        let heap = good.len() - 40;
+        // every truncation and every flipped heap byte is an error or a decode, never a panic
+        for cut in (2880 * 2..good.len()).step_by(7) {
+            assert!(decode(&good[..cut], 1).is_err());
+        }
+        for i in heap..good.len() {
+            let mut f = good.clone();
+            f[i] ^= 0xff;
+            let _ = decode(&f, 1);
+        }
+        // a descriptor pointing past the heap
+        let mut f = good.clone();
+        f[2880 * 2..2880 * 2 + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(decode(&f, 1).err().unwrap(), "corrupt compressed tile");
+        for (from, to) in [("RICE_1", "PLIO_1"), ("ZTILE2  =                    1", "ZTILE2  =                    2")] {
+            let cards: Vec<String> = TILE_RICE.0.iter().map(|c| c.replace(from, to)).collect();
+            let cards: Vec<&str> = cards.iter().map(String::as_str).collect();
+            assert!(decode(&tiled((&cards, TILE_RICE.1)), 1).is_err(), "{to}");
         }
     }
 }

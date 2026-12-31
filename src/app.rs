@@ -3,7 +3,7 @@
 
 use crate::folder_list::{Action, FolderList, Row};
 use eframe::egui::{
-    self, text::LayoutJob, Align2, Color32, ColorImage, FontId, Key, Painter, Pos2, Rect, Response, Sense, TextFormat,
+    self, Align2, Color32, ColorImage, FontId, Key, Painter, Pos2, Rect, Response, Sense,
     TextureFilter, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use kcfits::cache::{
@@ -15,11 +15,12 @@ use kcfits::decode::{read_header, Header};
 use kcfits::pipeline::{debayer_crop, linear_curve, par_chunks, render, render_rgb_with, stf_curve, Image};
 use kcfits::settings::{self, Settings};
 use kcfits::tree::{self, Event as WalkEvent, Folder};
+use kcfits::update::{self, Channel, Version};
 use kcfits::watch::{self, Change, Watcher};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,9 +33,9 @@ const STATUS_HEIGHT: f32 = 22.0;
 const BACKGROUND: Color32 = Color32::from_gray(18);
 const TEXT: Color32 = Color32::from_gray(190);
 const REJECTED_TEXT: Color32 = Color32::from_rgb(240, 130, 100);
+/// The update flag in the status line.
+const UPDATE_TEXT: Color32 = Color32::from_rgb(110, 190, 255);
 /// Background deviation from the filter group, in percent, past which the status line flags it.
-const BG_WARN_PCT: f32 = 15.0;
-const BG_WARN_TEXT: Color32 = Color32::from_rgb(255, 200, 60);
 /// Largest zoom, as a multiple of 100% (one image pixel per physical screen pixel).
 const MAX_ZOOM: f32 = 8.0;
 /// Zoom step for `+` / `-`.
@@ -77,6 +78,7 @@ const KEYS: &[(&str, &str)] = &[
     ("F3", "timing HUD"),
     ("F5", "re-read the folder and the folder tree"),
     ("F11", "full screen"),
+    ("U", "open the page of the available update"),
     ("Esc", "close the folder list, leave full screen, or quit"),
 ];
 
@@ -103,6 +105,7 @@ enum Once {
     LastFolder,
     FirstFolder,
     FolderList,
+    Update,
 }
 
 /// Key, whether Ctrl is held, and the action.
@@ -126,6 +129,7 @@ const ONCE_KEYS: &[(Key, bool, Once)] = &[
     (Key::PageDown, true, Once::LastFolder),
     (Key::PageUp, true, Once::FirstFolder),
     (Key::F, false, Once::FolderList),
+    (Key::U, false, Once::Update),
 ];
 
 /// Actions of this pass's key presses, in order. Key-repeat events are ignored, so holding a key
@@ -177,6 +181,7 @@ pub fn run(startup: Startup) -> Result<(), String> {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             let mut viewer = Viewer::new(cc.egui_ctx.clone(), settings, config);
             viewer.incoming = incoming;
+            viewer.check_for_update();
             if let Some(path) = &path {
                 viewer.open(path);
             }
@@ -764,6 +769,16 @@ struct Viewer {
     view_dims: Option<(usize, usize)>,
     /// Pixel size the fit copies are made for.
     screen: (usize, usize),
+    /// Release channel the update check follows.
+    channel: Channel,
+    /// A newer version is out: the status line flags it and U opens its page.
+    update: Option<Version>,
+    /// Answer of the update check running in the background.
+    update_rx: Option<Receiver<Result<Option<Version>, update::Failed>>>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 impl Viewer {
@@ -780,10 +795,14 @@ impl Viewer {
         let (saved_tx, saved) = channel();
         let (c, n) = (ctx.clone(), notes_tx.clone());
         std::thread::spawn(move || settings_saver(config, save_rx, saved_tx, n, c));
+        let (channel, bad_channel) = update::effective_channel(&settings.update_channel, &update::running());
+        let bad_channel = bad_channel.then(|| "update_channel in kcfits.toml is not stable, beta or alpha; following this build's channel".to_string());
         let c = ctx.clone();
         std::thread::spawn(move || {
-            if let Some(note) = stale_registration() {
-                let _ = notes_tx.send(note);
+            // One message, so neither startup notice replaces the other.
+            let notes: Vec<String> = bad_channel.into_iter().chain(stale_registration()).collect();
+            if !notes.is_empty() {
+                let _ = notes_tx.send(notes.join("   "));
                 c.request_repaint();
             }
         });
@@ -829,7 +848,6 @@ impl Viewer {
             folder_jobs,
             found,
             keep_view: settings.keep_view,
-            settings,
             save_seq: 0,
             saver,
             saved,
@@ -861,6 +879,44 @@ impl Viewer {
             prepared: HashMap::new(),
             view_dims: None,
             screen: (3840, 2160),
+            channel,
+            update: update::flag(&settings, &update::running()),
+            update_rx: None,
+            settings,
+        }
+    }
+
+    /// Starts the daily update check in the background when it is due. Nothing waits for it: a
+    /// check still running when the viewer closes ends with the process, and the attempt is
+    /// already on disk.
+    fn check_for_update(&mut self) {
+        if !update::begin(&mut self.settings, unix_now()) {
+            return;
+        }
+        self.save_settings();
+        let (tx, rx) = channel();
+        self.update_rx = Some(rx);
+        let (channel, ctx) = (self.channel, self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check(channel));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Records the answer of the update check. A failed check, or one whose thread died, is silent
+    /// and changes nothing: the start already put the next attempt an hour away.
+    fn receive_update(&mut self) {
+        let result = match self.update_rx.as_ref().map(|rx| rx.try_recv()) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Err(TryRecvError::Disconnected)) => Err(update::Failed),
+            Some(Ok(result)) => result,
+        };
+        self.update_rx = None;
+        if let Ok(found) = result {
+            self.settings.update_checked = unix_now();
+            self.settings.update_found = update::merged(self.settings.update_found, found, self.channel, &update::running());
+            self.update = self.settings.update_found;
+            self.save_settings();
         }
     }
 
@@ -1636,9 +1692,12 @@ impl Viewer {
             self.open(&path);
             self.ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
-        if let Some(note) = self.notes.try_iter().last() {
-            self.notice = note;
+        // Notes of one pass share the line; none replaces another.
+        let notes: Vec<String> = self.notes.try_iter().collect();
+        if !notes.is_empty() {
+            self.notice = notes.join("   ");
         }
+        self.receive_update();
         while let Ok(msg) = self.loader.results.try_recv() {
             let (path, result) = match msg {
                 Msg::Frame(gen, path, result) if gen == self.folder_gen => (path, result),
@@ -1737,6 +1796,8 @@ impl Viewer {
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
             self.open(&path);
+            // Explorer keeps keyboard focus after a drop; take it so the arrow keys work at once
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
         if self.files.is_empty() {
             return pointer;
@@ -1834,6 +1895,12 @@ impl Viewer {
             Once::Undo => self.undo(),
             Once::ToggleView => self.toggle_view(),
             Once::Stretch => self.stretch_on = !self.stretch_on,
+            // The address holds nothing but the parsed version.
+            Once::Update => {
+                if let Some(v) = &self.update {
+                    ctx.open_url(egui::OpenUrl::new_tab(update::release_url(v)));
+                }
+            }
             // The rest act on the list.
             _ if self.files.is_empty() => {}
             Once::Bayer => self.cycle_bayer(),
@@ -2160,47 +2227,37 @@ impl Viewer {
         self.last_pass = now;
     }
 
-    /// Background median of `median`'s file against the median of medians of its filter group
-    /// (frames scanned so far, at least 3), in percent. Green for colour frames.
-    fn bg_delta(&self, filter: &str, median: u16) -> Option<f32> {
-        let mut m: Vec<u16> = self.files.iter().filter(|e| e.filter == filter).filter_map(|e| self.stats_of(&e.path)).map(|s| s[1].0).collect();
-        if m.len() < 3 {
-            return None;
-        }
-        let mid = m.len() / 2;
-        let group = *m.select_nth_unstable(mid).1 as f32;
-        (group > 0.0).then(|| (median as f32 - group) / group * 100.0)
+    /// Appends the update flag to `s` between `lead` and `trail`; returns its byte range in `s`,
+    /// empty when no update is known.
+    fn update_flag(&self, s: &mut String, lead: &str, trail: &str) -> std::ops::Range<usize> {
+        let Some(v) = &self.update else { return 0..0 };
+        *s += lead;
+        let start = s.len();
+        *s += &format!("update {v} (U)");
+        let flag = start..s.len();
+        *s += trail;
+        flag
     }
 
-    /// Status line pieces and their colours.
-    fn status(&self) -> Vec<(String, Color32)> {
-        let base = if self.rejected_mode { REJECTED_TEXT } else { TEXT };
-        let mut parts = Vec::new();
+    /// Status line: the text at the left edge, the byte range of it drawn in the update colour,
+    /// and the text at the right edge (scan progress, then filter and position).
+    fn status(&self) -> (String, std::ops::Range<usize>, String) {
         let mut s = if self.rejected_mode { "REJECTED VIEW   ".to_string() } else { String::new() };
         let Some(entry) = self.files.get(self.current) else {
             if self.tree.is_some() {
                 s += &format!("no frames{}   ", self.folder_status());
             }
-            return vec![(s + &self.notice, base)];
+            let flag = self.update_flag(&mut s, "", "   ");
+            return (s + &self.notice, flag, "F1 - Help".into());
         };
-        let (start, end) = self.group();
-        let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
-        let group = if entry.filter.is_empty() { String::new() } else { format!("{} ", entry.filter) };
-        s += &format!("{name}   {group}{}/{}   [{}/{}]", self.current - start + 1, end - start, self.current + 1, self.files.len());
+        s += &entry.path.file_name().unwrap_or_default().to_string_lossy();
         s += &self.folder_status();
-        // Green channel for colour frames; mono repeats its one plane.
-        if let Some([_, (median, mad), _]) = self.stats_of(&entry.path) {
-            s += &format!("   bg {median} \u{00b1}{mad}");
-            if let Some(d) = self.bg_delta(&entry.filter, median) {
-                parts.push((std::mem::take(&mut s), base));
-                parts.push((format!(" ({d:+.0}%)"), if d.abs() > BG_WARN_PCT { BG_WARN_TEXT } else { base }));
-            }
-        } else if let Some(e) = self.errors.get(&entry.path) {
+        if let Some(e) = self.errors.get(&entry.path) {
             s += &format!("   cannot show: {e}");
-        } else {
+        } else if self.stats_of(&entry.path).is_none() {
             s += "   loading";
         }
-        s += &format!("   {:.0}%{}", self.zoom_pct, if self.view.is_none() { " fit" } else { "" });
+        s += &format!("   zoom {:.0}%", self.zoom_pct);
         if self.keep_view {
             s += "   KEEP";
         }
@@ -2215,19 +2272,19 @@ impl Viewer {
         if self.headers.is_some() {
             s += "   reading headers";
         }
-        let (done, total) = self.loader.scan_progress();
-        if done < total {
-            s += &format!("   scan {done}/{total}");
-        }
         if !self.by_filter {
             s += "   time order";
         }
+        let flag = self.update_flag(&mut s, "   ", "");
         if !self.notice.is_empty() {
             s += "   ";
             s += &self.notice;
         }
-        parts.push((s, base));
-        parts
+        let (start, end) = self.group();
+        let (done, total) = self.loader.scan_progress();
+        let scan = if done < total { format!("scan {done}/{total}   ") } else { String::new() };
+        let group = if entry.filter.is_empty() { String::new() } else { format!("{} ", entry.filter) };
+        (s, flag, format!("F1 - Help   {scan}{group}{}/{}   [{}/{}]", self.current - start + 1, end - start, self.current + 1, self.files.len()))
     }
 
     /// `   folder 3/14+  rel\path` after a folder open (`+` while the walk runs; `-` for a folder
@@ -2350,13 +2407,18 @@ impl eframe::App for Viewer {
             let painter = ui.painter().with_clip_rect(area);
             self.draw_image(&painter, &resp, area, pointer);
             let painter = ui.painter();
-            let status = Pos2::new(full.left() + 8.0, full.bottom() - STATUS_HEIGHT / 2.0);
-            let mut job = LayoutJob::default();
-            for (text, color) in self.status() {
-                job.append(&text, 0.0, TextFormat::simple(FontId::monospace(13.0), color));
+            let (left, flag, right) = self.status();
+            let colour = if self.rejected_mode { REJECTED_TEXT } else { TEXT };
+            let y = full.bottom() - STATUS_HEIGHT / 2.0;
+            let taken = painter.text(Pos2::new(full.right() - 8.0, y), Align2::RIGHT_CENTER, right, FontId::monospace(13.0), colour);
+            // a long file name is clipped where the right-hand text starts
+            let room = Rect::from_min_max(Pos2::new(full.left(), area.bottom()), Pos2::new(taken.left() - 16.0, full.bottom()));
+            let mut job = egui::text::LayoutJob::default();
+            for (part, colour) in [(&left[..flag.start], colour), (&left[flag.clone()], UPDATE_TEXT), (&left[flag.end..], colour)] {
+                job.append(part, 0.0, egui::TextFormat::simple(FontId::monospace(13.0), colour));
             }
             let galley = painter.layout_job(job);
-            painter.galley(status - Vec2::new(0.0, galley.size().y / 2.0), galley, TEXT);
+            painter.with_clip_rect(room).galley(Pos2::new(full.left() + 8.0, y - galley.size().y / 2.0), galley, colour);
             if self.info {
                 if let Some(text) = self.info_text() {
                     overlay(painter, area.left_top() + Vec2::splat(10.0), Align2::LEFT_TOP, text);
@@ -2620,7 +2682,7 @@ mod tests {
         assert!(d.join("rejected").join("b.fits").exists() && a.exists());
         assert!(!has(&v, &d.join("b.fits")));
         assert_index(&v);
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// Destructive and mode keys act once per press; repeats are ignored.
@@ -2666,7 +2728,7 @@ mod tests {
         assert!(has(&v, &a), "header results dropped the restored frame");
         assert_eq!(names(&v), ["a.fits", "b.fits", "c.fits"]);
         assert_index(&v);
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// A failed undo is reported and set aside; the next Ctrl+Z restores the older move.
@@ -2685,7 +2747,7 @@ mod tests {
         settle(&mut v, |v| !v.move_running);
         assert!(d.join("1.fits").exists() && has(&v, &d.join("1.fits")));
         assert_eq!(v.current_path(), Some(&d.join("1.fits")));
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// While a move runs, another Delete moves nothing.
@@ -2700,7 +2762,7 @@ mod tests {
         settle(&mut v, |v| !v.move_running);
         assert_eq!(std::fs::read_dir(d.join("rejected")).unwrap().count(), 1);
         assert!(d.join("b.fits").exists());
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// Findings 11 and 12: un-reject mode comes only from V, and opening another folder clears the
@@ -2725,7 +2787,7 @@ mod tests {
         v.open(&d.join("b.fits"));
         settle(&mut v, |v| !v.rejected_mode);
         assert_eq!(v.back_to, None);
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// A VANISHED result for a file that is back on disk keeps it in the list.
@@ -2739,7 +2801,7 @@ mod tests {
         settle(&mut v, |v| v.files.len() == 1);
         assert!(has(&v, &d.join("a.fits")));
         assert!(!v.errors.contains_key(&d.join("a.fits")), "a must load again");
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// A missing path and a file not in the listing both give a notice.
@@ -2754,7 +2816,7 @@ mod tests {
         v.open(&d.join("notes.txt"));
         settle(&mut v, |v| !v.files.is_empty());
         assert!(v.notice.contains("not an image in this folder"), "{}", v.notice);
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     fn tree_of(n: usize) -> Tree {
@@ -2881,7 +2943,7 @@ mod tests {
         assert!(v.found.try_recv().is_err(), "background work started behind the list");
         v.press(vec![Once::Escape]);
         assert!(!v.folder_list.is_open());
-        std::fs::remove_dir_all(&d).unwrap();
+        kcfits::remove_test_dir(&d);
     }
 
     /// Image folders `names` (relative to a new root, "" for the root) with two frames each.
@@ -2940,7 +3002,7 @@ mod tests {
         settle(&mut v, |v| v.tree.is_none());
         assert_eq!(v.current_path(), Some(&folders[1].path.join("2.fits")));
         assert_eq!(v.folder_status(), "");
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// Folder moves, landing where the user left a folder, prepared neighbours, counts after a
@@ -2986,7 +3048,7 @@ mod tests {
         assert!(v.notice.contains("undone in folder ."), "{}", v.notice);
         assert!(v.folder_status().starts_with("   folder 1/3"));
         assert_eq!((v.tree.as_ref().unwrap().folders[0].frames, v.tree.as_ref().unwrap().folders[0].rejected), (2, 0));
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// Two image folders (the root and `a`) under a root opened as a tree, header order known.
@@ -3036,7 +3098,7 @@ mod tests {
         assert!(v.folder_status().starts_with("   folder 2/2  a"), "{}", v.folder_status());
         std::thread::sleep(Duration::from_millis(200));
         assert!(x.exists() && !root.join("rejected").exists(), "a frame of the folder being left was moved");
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// An open that fails (here the one an undo starts in another folder) leaves the folder index
@@ -3063,7 +3125,7 @@ mod tests {
         assert_eq!((v.dir.clone(), v.tree.as_ref().unwrap().at), (folders[1].path.clone(), Some(1)));
         assert!(v.pending.is_none() && v.notice == "cannot read the folder");
         assert!(v.folder_status().starts_with("   folder 2/2  a"), "{}", v.folder_status());
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// A reject that completes after the user left the folder is applied to the folder's kept
@@ -3091,7 +3153,7 @@ mod tests {
         let stale = vec![Entry::placeholder(folders[1].path.join("old.fits")); kept + 1];
         v.apply(Found::Prepared(folders[1].path.clone(), stale, None));
         assert_eq!(v.prepared[&folders[1].path].entries.len(), kept);
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// A Bayer override is not carried back into a folder through its kept data.
@@ -3110,7 +3172,7 @@ mod tests {
         v.nav(Nav::Prev);
         assert_eq!((v.dir.clone(), v.bayer), (root.clone(), Bayer::Header));
         assert!(v.frames.values().all(|f| f.bayer == Bayer::Header), "frame built with the old override shown");
-        std::fs::remove_dir_all(&root).unwrap();
+        kcfits::remove_test_dir(&root);
     }
 
     /// A pending open of a new root is not cancelled by F5 or by actions inside the old tree:
@@ -3128,8 +3190,8 @@ mod tests {
         settle(&mut v, |v| v.pending.is_none());
         assert!(v.notice.contains("no FITS or XISF files in") && v.notice.contains("rootopen-new"), "{}", v.notice);
         assert_eq!(v.dir, root, "the folder on screen stays");
-        std::fs::remove_dir_all(&root).unwrap();
-        std::fs::remove_dir_all(&other).unwrap();
+        kcfits::remove_test_dir(&root);
+        kcfits::remove_test_dir(&other);
     }
 
     /// Moves started before the walk the counts come from are not counted again; the rejected
@@ -3161,6 +3223,103 @@ mod tests {
         assert!(v.pointer_allowed(false, t + Duration::from_secs(1)));
     }
 
+    /// The flag comes from the stored version alone, U acts once per press and opens only the page
+    /// built from that version, and only an answer of a check changes what is stored.
+    #[test]
+    fn update_flag_key_and_check_result() {
+        let key = |repeat, modifiers| egui::Event::Key { key: Key::U, physical_key: None, pressed: true, repeat, modifiers };
+        let none = egui::Modifiers::NONE;
+        assert_eq!(once_presses(&[key(false, none), key(true, none), key(false, egui::Modifiers::COMMAND)]), vec![Once::Update], "no repeat, no Ctrl+U");
+        let opened = |v: &Viewer| {
+            v.ctx.output(|o| o.commands.iter().filter_map(|c| if let egui::OutputCommand::OpenUrl(u) = c { Some(u.url.clone()) } else { None }).collect::<Vec<_>>())
+        };
+        let answer = |v: &mut Viewer, result| {
+            let (tx, rx) = channel();
+            v.update_rx = Some(rx);
+            tx.send(result).unwrap();
+            v.receive_update();
+            assert!(v.update_rx.is_none());
+        };
+        let mut v = viewer(Vec::new(), 0);
+        assert!(v.update.is_none() && v.update_rx.is_none(), "no check starts on its own in a test");
+        v.press(vec![Once::Update]);
+        assert!(opened(&v).is_empty() && v.status().1.is_empty() && !v.status().0.contains("update"));
+        // Nothing newer, with nothing stored: still no flag.
+        answer(&mut v, Ok(None));
+        answer(&mut v, Ok(Some(update::running())));
+        assert!(v.update.is_none() && v.settings.update_found.is_none() && v.settings.update_checked > 1_700_000_000);
+        // Switched off or not due: no check starts and nothing is written.
+        let before = v.settings.clone();
+        v.check_for_update();
+        v.settings.update_check = false;
+        v.settings.update_checked = 0;
+        v.check_for_update();
+        assert!(v.update_rx.is_none() && v.save_seq == 2, "two answers saved, no start");
+        v.settings = before;
+
+        let newer = Version::parse("999.0.0");
+        answer(&mut v, Ok(newer));
+        assert!(v.settings.update_found == newer && v.update == newer);
+        let (left, flag, _) = v.status();
+        assert_eq!(&left[flag], "update 999.0.0 (U)");
+        v.tree = Some(tree_of(1));
+        v.press(vec![Once::FolderList, Once::Update]);
+        assert!(v.folder_list.is_open() && opened(&v).is_empty(), "the folder list takes the key");
+        v.press(vec![Once::Escape, Once::Update]);
+        assert_eq!(opened(&v), ["https://github.com/chvvkumar/kc_fitsviewer/releases/tag/v999.0.0"]);
+        v.tree = None;
+        v.files = vec![entry("a.fits", "L", "")];
+        v.notice = "note".into();
+        let (left, flag, _) = v.status();
+        assert!(left.ends_with("   update 999.0.0 (U)   note") && &left[flag] == "update 999.0.0 (U)", "{left}");
+
+        // A failed check and a check thread that died change nothing: the start recorded the attempt.
+        let (before, saves) = (v.settings.clone(), v.save_seq);
+        answer(&mut v, Err(update::Failed));
+        let (tx, rx) = channel::<Result<Option<Version>, update::Failed>>();
+        v.update_rx = Some(rx);
+        v.receive_update();
+        assert!(v.update_rx.is_some(), "still running");
+        drop(tx);
+        v.receive_update();
+        assert!(v.update_rx.is_none() && v.update == newer && v.settings == before && v.save_seq == saves);
+        // An answer with nothing newer keeps the flag: it never lowers what is stored.
+        v.settings.update_checked = 0;
+        answer(&mut v, Ok(None));
+        answer(&mut v, Ok(Some(update::running())));
+        assert!(v.update == newer && v.settings.update_found == newer && v.settings.update_checked > 1_700_000_000);
+
+        // At start: a stored newer version is flagged before any check. A bad channel falls back,
+        // with a notice from a background thread.
+        let config = std::env::temp_dir().join(format!("kcfits-app-test-update-{}.toml", std::process::id()));
+        let start = |s: Settings| Viewer::new(egui::Context::default(), s, config.clone());
+        let mut v = start(Settings { update_found: newer, update_channel: "nightly".into(), ..Settings::default() });
+        assert!(v.update == newer && v.channel == update::running().channel());
+        let t = Instant::now();
+        while !v.notice.contains("update_channel") {
+            assert!(t.elapsed() < Duration::from_secs(20), "timed out; notice: {}", v.notice);
+            std::thread::sleep(Duration::from_millis(5));
+            v.receive();
+        }
+        // Not flagged: a version the channel does not see, and any version with the check switched off.
+        assert!(start(Settings { update_found: Version::parse("999.0.0-beta.1"), update_channel: "stable".into(), ..Settings::default() }).update.is_none());
+        assert!(start(Settings { update_found: newer, update_check: false, ..Settings::default() }).update.is_none());
+    }
+
+    /// Notes that arrive in the same pass share the line.
+    #[test]
+    fn notes_of_one_pass_are_joined() {
+        let mut v = viewer(Vec::new(), 0);
+        let (tx, rx) = channel();
+        v.notes = rx;
+        tx.send("first".to_string()).unwrap();
+        tx.send("second".to_string()).unwrap();
+        v.receive();
+        assert_eq!(v.notice, "first   second");
+        v.receive();
+        assert_eq!(v.notice, "first   second", "no note: the line stays");
+    }
+
     /// A toggles auto-stretch once per press. Off: the frame is drawn again from memory with no
     /// stretch, the status line says so, L does nothing, and the background figure stays.
     #[test]
@@ -3178,15 +3337,15 @@ mod tests {
         assert!(!v.stretch_on);
         v.pick_shown();
         assert!(v.shown_id > id && v.shown.as_ref().unwrap().stretch.is_none());
-        let status = || v.status().into_iter().map(|(s, _)| s).collect::<String>();
-        assert!(status().contains("NO STRETCH") && status().contains("bg "), "{}", status());
+        let status = || v.status().0;
+        assert!(status().contains("NO STRETCH") && status().contains("zoom "), "{}", status());
         v.press(vec![Once::Lock]);
         assert!(v.lock.is_none() && v.notice.contains("auto-stretch is off"), "{}", v.notice);
         v.go(1);
         assert!(!v.stretch_on, "off for every frame until toggled");
         v.press(vec![Once::Stretch]);
-        assert!(v.stretch_on && !v.status().iter().any(|(s, _)| s.contains("NO STRETCH")));
-        std::fs::remove_dir_all(&d).unwrap();
+        assert!(v.stretch_on && !v.status().0.contains("NO STRETCH"));
+        kcfits::remove_test_dir(&d);
     }
 
     /// Off, every channel goes through the same straight curve (colour balance kept); on, the

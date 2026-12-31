@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Registry::{
 const CLASSES: &str = r"Software\Classes";
 const PROGID: &str = "KCFITS.Image";
 const VERB_TEXT: &str = "Open in KCFITS Viewer";
-const EXTS: [&str; 4] = [".fits", ".fit", ".fts", ".xisf"];
+const EXTS: [&str; 5] = [".fits", ".fit", ".fts", ".fz", ".xisf"];
 
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()

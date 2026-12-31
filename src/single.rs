@@ -285,7 +285,6 @@ fn send(h: HANDLE, msg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
     fn sid() -> String {
@@ -314,17 +313,18 @@ mod tests {
     #[test]
     fn second_instance_forwards_path() {
         let name = format!(r"\\.\pipe\kcfits-selftest-{}", std::process::id());
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let w2 = wakes.clone();
+        // The listener sends the path, then wakes: the message is always there when the wake arrives, so the
+        // wake can lag the message. Wakes are counted through a channel so the test waits for each one.
+        let (wake_tx, wakes) = channel();
         let Instance::Primary(rx) = acquire_named(&name, &sid(), None, move || {
-            w2.fetch_add(1, Ordering::SeqCst);
+            let _ = wake_tx.send(());
         }) else {
             panic!("first acquire must be primary");
         };
         let p = PathBuf::from("C:\\Astro dir\\M\u{fc}ll\\sub 1.fits");
         assert!(matches!(acquire_named(&name, &sid(), Some(&p), || {}), Instance::Forwarded));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), p);
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        wakes.recv_timeout(Duration::from_secs(5)).expect("one wake per accepted message");
         assert!(matches!(acquire_named(&name, &sid(), None, || {}), Instance::Forwarded));
         // untrusted input is dropped: invalid UTF-8, a relative path, a NUL; then a good message still arrives
         raw_send(&name, &[0xff, 0xfe, 0x41]);
@@ -333,7 +333,10 @@ mod tests {
         assert!(matches!(acquire_named(&name, &sid(), Some(&p), || {}), Instance::Forwarded));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), p);
         assert!(rx.try_recv().is_err());
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        // The listener handles one client at a time, so everything sent before this message was handled before
+        // its wake: exactly two wakes in total, none from the empty or the rejected messages.
+        wakes.recv_timeout(Duration::from_secs(5)).expect("one wake per accepted message");
+        assert!(wakes.try_recv().is_err());
     }
 
     #[test]

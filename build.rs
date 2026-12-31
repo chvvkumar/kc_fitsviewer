@@ -1,6 +1,17 @@
 // Embeds assets/icon.ico as the exe icon resource. Without a resource compiler the build continues without it.
+// It also settles the version the program reports: `KCFITS_VERSION` when set, else the package version.
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[allow(dead_code)]
+#[path = "src/version.rs"]
+mod version;
+
+/// The version compiled in: `KCFITS_VERSION` when a release build sets it, else the package version.
+fn app_version() -> Result<String, String> {
+    let package = std::env::var("CARGO_PKG_VERSION").map_err(|e| format!("CARGO_PKG_VERSION: {e}"))?;
+    version::app_version(&package, std::env::var("KCFITS_VERSION").ok().as_deref())
+}
 
 /// Directory holding windres: PATH first, then the per-user WinLibs install.
 fn find_windres() -> Option<PathBuf> {
@@ -63,6 +74,15 @@ fn icon_object() -> Result<PathBuf, String> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=src/version.rs");
+    println!("cargo:rerun-if-env-changed=KCFITS_VERSION");
+    match app_version() {
+        Ok(v) => println!("cargo:rustc-env=KCFITS_VERSION={v}"),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
